@@ -5,6 +5,7 @@
 //! `gui.ps1` can drive either engine.
 
 mod decode;
+mod diff;
 mod log;
 mod pipeline;
 mod rasterize;
@@ -766,6 +767,110 @@ fn process_file(
     Ok(stats)
 }
 
+/// 画質比較のusage（`dpo diff`）。
+fn diff_usage() -> ! {
+    eprintln!(
+        "usage: dpo diff [options] A.pdf B.pdf\n\
+         \x20 --out DIR        出力先フォルダ（既定 diff-out）\n\
+         \x20 --stats-dpi N    差分を数える解像度（既定 150）\n\
+         \x20 --panel-dpi N    比較パネルの解像度（既定 600）\n\
+         \x20 --top N          パネルにする上位ページ数（既定 4）\n\
+         \x20 --crop N         切り出し半径（パネル解像度の画素、既定 400）\n\
+         \x20 --width N        パネル画像の幅（既定 900）\n\
+         \x20 --version        版数を表示"
+    );
+    std::process::exit(2)
+}
+
+/// `dpo diff A.pdf B.pdf` — 2つのPDFを描画して画素差を数え、比較パネルを出す。
+///
+/// 旧 `tools/diff_render.py`（pypdfium2 + Pillow）の置き換え。縮小方式やぼかしを
+/// 変えたときの画質影響を目視で確かめるために使う。
+fn run_diff(argv: &[String]) {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut out_dir = PathBuf::from("diff-out");
+    let mut options = diff::DiffOptions::default();
+    let mut it = argv.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || it.next().cloned().unwrap_or_else(|| diff_usage());
+        match arg.as_str() {
+            "--out" => out_dir = PathBuf::from(value()),
+            "--stats-dpi" => {
+                options.stats_dpi = value().parse().unwrap_or_else(|_| diff_usage());
+            }
+            "--panel-dpi" => {
+                options.panel_dpi = value().parse().unwrap_or_else(|_| diff_usage());
+            }
+            "--top" => {
+                options.top_pages = value().parse().unwrap_or_else(|_| diff_usage());
+            }
+            "--crop" => {
+                options.crop_half = value().parse().unwrap_or_else(|_| diff_usage());
+            }
+            "--width" => {
+                options.panel_width = value().parse().unwrap_or_else(|_| diff_usage());
+            }
+            "--version" | "-V" => {
+                println!("{VERSION}");
+                std::process::exit(0)
+            }
+            "-h" | "--help" => diff_usage(),
+            other => {
+                if other.starts_with("--") {
+                    diff_usage()
+                }
+                inputs.push(PathBuf::from(other));
+            }
+        }
+    }
+    if inputs.len() != 2 {
+        diff_usage();
+    }
+
+    // 既定のラベルはファイル名から作る。ただし最適化の出力はどちらも
+    // `<図面名>_2値化.pdf` なので、そのままでは両側が同じ名前になり
+    // 凡例で区別できない。親フォルダー名を頭に付けて必ず分かるようにする。
+    let label_of = |path: &Path| -> String {
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "output".to_string());
+        match path.parent().and_then(|p| p.file_name()) {
+            Some(folder) => format!("{}/{}", folder.to_string_lossy(), stem),
+            None => stem,
+        }
+    };
+    let label_a = label_of(&inputs[0]);
+    let label_b = label_of(&inputs[1]);
+
+    match diff::diff_pdfs(&label_a, &inputs[0], &label_b, &inputs[1], &out_dir, &options) {
+        Ok(result) => {
+            println!(
+                "{{\"pages\": {}, \"total_diff_pixels\": {}, \
+                 \"black_a\": {}, \"isolated_a\": {}, \"black_b\": {}, \"isolated_b\": {}, \
+                 \"stats\": \"{}\", \"panels\": [{}]}}",
+                result.pages,
+                result.total_diff_pixels,
+                result.black_a.0,
+                result.black_a.1,
+                result.black_b.0,
+                result.black_b.1,
+                json_escape(&diff::stats_path(&out_dir).display().to_string()),
+                result
+                    .panels
+                    .iter()
+                    .map(|name| format!("\"{}\"", json_escape(name)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        Err(error) => {
+            eprintln!("エラー: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// 全ページ画像化のusage（`dpo rasterize`）。
 fn rasterize_usage() -> ! {
     eprintln!(
@@ -1057,6 +1162,11 @@ fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.first().map(String::as_str) == Some("rasterize") {
         run_rasterize(&raw[1..]);
+        return;
+    }
+    // サブコマンド: `dpo diff A.pdf B.pdf` は画質比較（旧 tools/diff_render.py 相当）。
+    if raw.first().map(String::as_str) == Some("diff") {
+        run_diff(&raw[1..]);
         return;
     }
     let args = parse_args();
