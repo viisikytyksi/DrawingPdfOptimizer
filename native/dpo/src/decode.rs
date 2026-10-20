@@ -15,8 +15,6 @@ pub struct Decoded {
     pub gray: Option<Vec<u8>>,
     pub width: u32,
     pub height: u32,
-    /// True when the source image is 1 bit per component (CCITT/G4 or 1-bit Flate).
-    pub one_bit: bool,
 }
 
 pub fn filter_names(dict: &Dictionary) -> Vec<Vec<u8>> {
@@ -85,14 +83,12 @@ fn decode_jpeg(data: &[u8]) -> Result<Decoded, String> {
             gray: Some(pixels),
             width,
             height,
-            one_bit: false,
         }),
         n if n == count * 3 => Ok(Decoded {
             rgb: Some(pixels),
             gray: None,
             width,
             height,
-            one_bit: false,
         }),
         n => Err(format!(
             "unsupported JPEG sample layout: {n} bytes for {width}x{height} (components={})",
@@ -149,7 +145,6 @@ fn decode_flate(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
             gray: Some(gray),
             width,
             height,
-            one_bit: bits == 1,
         });
     }
     let rgb = samples_to_rgb(&raw, width, height, bits, colors)?;
@@ -158,7 +153,6 @@ fn decode_flate(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
         gray: None,
         width,
         height,
-        one_bit: bits == 1,
     })
 }
 
@@ -203,7 +197,6 @@ fn decode_ccitt(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
         gray: Some(gray),
         width,
         height,
-        one_bit: true,
     })
 }
 

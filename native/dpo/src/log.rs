@@ -2,6 +2,7 @@
 //! one row per file plus run start/end rows, and automatic fallback to another
 //! directory when the primary location cannot be written.
 
+use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -50,6 +51,12 @@ impl ProcessingLog {
             .clone()
             .or_else(|| output_dir.clone())
             .unwrap_or_else(|| source_parent.clone());
+        // ログの保存先は「ユーザーが指定したフォルダ」「出力先」「入力元」の順に
+        // 決まるが、どれもまだ存在しないことがある（rasterize は出力フォルダーを
+        // 自分で作るので、--log-dir に出力先を渡すと必ずこの状態になる）。
+        // 親フォルダーが無いまま書き込むと os error 3 で失敗し、代替先へ流れて
+        // 「ログが残っていない」ように見えるので、ここで先に作っておく。
+        let _ = fs::create_dir_all(&base);
         ProcessingLog {
             path: Some(base.join(LOG_NAME)),
             fallback_dir,

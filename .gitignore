@@ -1,17 +1,20 @@
-# 同梱ポータブルPythonランタイム（約61MB）
-# 実体はリポジトリに入れず、配布zip側で持つ。SnipOCR の dist/tesseract/ と同じ方針。
-# 再構成の手順は README.md の「ランタイムの再構成」を参照。
+# Pythonランタイムは 2026-10-19 に完全撤去した（native/dpo の Rust 実装へ移行）。
+# runtime/ を再作成しないこと。ここに残すのは、誤って復活させた場合の保険。
 /runtime/
-# tools/ は追跡する（2026-10-16: diff_render.py を追加。セッション用の動的スクリプトは置かない）
+# tools/ は追跡する。セッション用の動的スクリプトは置かない。
 /tools/sessions/
 /validation-output/
 
-# Python
+# Python（移行前の名残。ファイルは全て削除済み）
 __pycache__/
 *.pyc
 
 # 配布アーカイブ
 *.zip
+# build-dist.ps1 が作るステージングフォルダー（zip の中身を展開しただけ）
+/dist/
+# 配布フォルダー直下へコピーする実行ファイル（ビルド成果物。native/dpo/target から複製する）
+/dpo.exe
 
 # 作業ファイル
 *.tmp
@@ -20,6 +23,10 @@ __pycache__/
 
 # 動作確認に使ったPDF（実業務のファイルを誤って含めないため）
 *.pdf
+# 実図面フォルダー（大容量の実データ。分割zipも含む）
+/実図面/
+# 開発中の計測ログ・出力の残骸
+/out-rust/
 
 # OS/エディタ
 Thumbs.db

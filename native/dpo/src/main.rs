@@ -7,9 +7,11 @@
 mod decode;
 mod log;
 mod pipeline;
+mod rasterize;
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -17,7 +19,6 @@ use fax::encoder::Encoder;
 use fax::{Color, VecWriter};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
-use decode::is_one_bit_dict;
 use log::ProcessingLog;
 use pipeline::Options;
 
@@ -51,7 +52,8 @@ fn usage() -> ! {
          \x20 --contrast F           コントラスト（既定 1.15）\n\
          \x20 --threshold N          黒を増減（既定 0）\n\
          \x20 --no-auto-contrast     自動コントラストを行わない\n\
-         \x20 --no-sharpen           シャープ化を行わない\n\
+         \x20 --sharpen              アンシャープ処理を行う（既定ではオフ）\n\
+         \x20 --no-sharpen           アンシャープ処理を行わない\n\
          \x20 --denoise              ノイズ除去（孤立点除去）を行う\n\
          \x20 --include-small        小さい画像も処理する\n\
          \x20 --keep-metadata        PDFメタデータを残す\n\
@@ -60,7 +62,7 @@ fn usage() -> ! {
          \x20 --log-fallback-dir DIR ログを書けないときの退避先\n\
          \x20 --fullname NAME        ログに記録する氏名\n\
          \x20 --jobs N               並列数（既定 0 = 自動）\n\
-         \x20 --resize lanczos|bilinear|bicubic|nearest  縮小方式（既定 nearest。lanczos=Pillow互換）\n\
+         \x20 --resize bilinear|lanczos|bicubic|nearest  縮小方式（既定 bilinear。lanczos は約2倍遅いが Pillow 互換に近い）\n\
          \x20 --version              版数を表示"
     );
     std::process::exit(2)
@@ -74,7 +76,7 @@ fn parse_args() -> Args {
         contrast: 1.15,
         threshold: 0,
         auto_contrast: true,
-        sharpen: true,
+        sharpen: false,
         denoise: false,
         include_small: false,
         keep_metadata: false,
@@ -84,7 +86,13 @@ fn parse_args() -> Args {
         fullname: String::new(),
         jobs: 0,
         timing: false,
-        resize_filter: pipeline::ResizeFilter::Nearest,
+        // 既定は bilinear。実測（実図面・84ページ・515画像）で lanczos より
+        // resize が 40.4秒 → 19.9秒（約半分）、全体で 91.2秒 → 69.2秒（−24%）。
+        // 2値化して1bitに落とす用途では、縮小方式の差が最終画質にほぼ現れないことを
+        // 目視で確認済み（2026-10-20 goichi 判断）。
+        // 画素を Pillow 版と最大限合わせたい場合や、縮小の輪郭をわずかに締めたい
+        // 場合は --resize lanczos を明示する（Python版 engine.py は lanczos 固定だった）。
+        resize_filter: pipeline::ResizeFilter::Bilinear,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -105,6 +113,7 @@ fn parse_args() -> Args {
                 args.threshold = value().parse::<i32>().unwrap_or(0).clamp(-30, 30)
             }
             "--no-auto-contrast" => args.auto_contrast = false,
+            "--sharpen" => args.sharpen = true,
             "--no-sharpen" => args.sharpen = false,
             "--denoise" => args.denoise = true,
             "--include-small" => args.include_small = true,
@@ -164,8 +173,7 @@ struct ImageRef {
     id: ObjectId,
     width: u32,
     height: u32,
-    data: Vec<u8>,
-    dict: Dictionary,
+    one_bit: bool,
 }
 
 struct ImageOutcome {
@@ -209,6 +217,7 @@ fn resolve_resources(doc: &Document, page_id: ObjectId) -> Result<Option<Diction
 }
 
 /// Collect image XObjects in page order, deduplicated by object id.
+/// Stream bytes and dictionaries remain owned by `doc` and are read by workers.
 fn collect_images(doc: &Document) -> Result<Vec<ImageRef>, String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -244,30 +253,32 @@ fn collect_images(doc: &Document) -> Result<Vec<ImageRef>, String> {
                 id: *id,
                 width: decode::integer(&stream.dict, b"Width").unwrap_or(0).max(0) as u32,
                 height: decode::integer(&stream.dict, b"Height").unwrap_or(0).max(0) as u32,
-                data: stream.content.clone(),
-                dict: stream.dict.clone(),
+                one_bit: decode::is_one_bit_dict(&stream.dict),
             });
         }
     }
     Ok(out)
 }
 
-/// Encode 1-bit pixels (1 byte/px, non-zero = white) as CCITT G4.
-fn encode_g4(bits: &[u8], width: usize, height: usize) -> Vec<u8> {
+/// Encode row-major packed black bits as CCITT G4 without materializing byte pixels.
+fn encode_g4(black_bits: &[u64], width: usize, height: usize) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let words = (width + 63) / 64;
     let writer = VecWriter::with_capacity(width * height / 8 + 64);
     let mut encoder = Encoder::new(writer);
-    let mut line: Vec<Color> = Vec::with_capacity(width);
     for y in 0..height {
-        line.clear();
-        line.extend(bits[y * width..(y + 1) * width].iter().map(|&value| {
-            if value != 0 {
-                Color::White
-            } else {
+        let row = &black_bits[y * words..(y + 1) * words];
+        let colors = (0..width).map(|x| {
+            if (row[x / 64] >> (x % 64)) & 1 != 0 {
                 Color::Black
+            } else {
+                Color::White
             }
-        }));
+        });
         encoder
-            .encode_line(line.iter().copied(), width as u32)
+            .encode_line(colors, width as u32)
             .expect("VecWriter is infallible");
     }
     encoder.finish().expect("VecWriter is infallible").finish()
@@ -293,13 +304,21 @@ fn process_image(
 ) -> Result<ImageOutcome, String> {
     use std::sync::atomic::Ordering;
     let t_decode = Instant::now();
-    let mut decoded = decode::decode(&image.dict, &image.data)?;
+    let image_stream = doc
+        .get_object(image.id)
+        .map_err(|e| format!("image object {:?}: {e}", image.id))?;
+    let Object::Stream(image_stream) = image_stream else {
+        return Err(format!("image object {:?} is not a stream", image.id));
+    };
+    let image_dict = &image_stream.dict;
+    let image_data = &image_stream.content;
+    let mut decoded = decode::decode(image_dict, image_data)?;
     totals
         .decode_ms
         .fetch_add(t_decode.elapsed().as_millis() as u64, Ordering::Relaxed);
 
     // pypdf composites an /SMask into the image before the Python engine sees it.
-    if let Ok(Object::Reference(mask_id)) = image.dict.get(b"SMask") {
+    if let Ok(Object::Reference(mask_id)) = image_dict.get(b"SMask") {
         if let Ok(Object::Stream(mask)) = doc.get_object(*mask_id) {
             if let Ok(mask_image) = decode::decode(&mask.dict, &mask.content) {
                 let t_composite = Instant::now();
@@ -351,14 +370,14 @@ fn process_image(
         .pixels
         .fetch_add((width as u64) * (height as u64), Ordering::Relaxed);
     let t_encode = Instant::now();
-    let g4 = encode_g4(&binary.pixels, width as usize, height as usize);
+    let g4 = encode_g4(&binary.black_bits, binary.w as usize, binary.h as usize);
     totals
         .encode_ms
         .fetch_add(t_encode.elapsed().as_millis() as u64, Ordering::Relaxed);
     Ok(ImageOutcome {
         index,
-        width,
-        height,
+        width: binary.w,
+        height: binary.h,
         g4,
         _threshold: binary.threshold,
     })
@@ -495,7 +514,7 @@ fn replace_refs(obj: &mut Object, remap: &HashMap<ObjectId, ObjectId>) {
 fn sweep_unreferenced(doc: &mut Document) -> usize {
     let mut reachable: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
     let mut stack: Vec<ObjectId> = Vec::new();
-    let mut push = |obj: &Object, stack: &mut Vec<ObjectId>| collect_refs(obj, stack);
+    let push = |obj: &Object, stack: &mut Vec<ObjectId>| collect_refs(obj, stack);
 
     for (_key, value) in doc.trailer.iter() {
         push(value, &mut stack);
@@ -602,7 +621,7 @@ struct FileStats {
 fn process_file(
     path: &Path,
     args: &Args,
-    progress: &mut dyn FnMut(usize, usize),
+    progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<FileStats, String> {
     let mut stats = FileStats {
         bytes_before: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
@@ -617,7 +636,9 @@ fn process_file(
         stats.metadata_stripped = strip_metadata(&mut doc);
     }
 
+    let collect_started = Instant::now();
     let images = collect_images(&doc)?;
+    let collect_ms = collect_started.elapsed().as_millis();
     let opts = Options {
         dpi: args.dpi,
         auto_contrast: args.auto_contrast,
@@ -639,7 +660,7 @@ fn process_file(
             continue;
         }
         let (max_width, max_height) = pipeline::a3_pixel_box(image.width, image.height, opts.dpi);
-        if is_one_bit_dict(&image.dict)
+        if image.one_bit
             && image.width <= max_width
             && image.height <= max_height
         {
@@ -658,19 +679,33 @@ fn process_file(
         .build()
         .map_err(|e| e.to_string())?;
     let totals = PhaseTotals::default();
+    // 進捗は「並列処理が終わってから」ではなく「1枚終わるごと」に出す。
+    // 以前は上の par_iter の完了後にまとめて progress() を呼んでいたため、
+    // 515枚の処理中はゲージが0%のまま動かず、最後の一瞬で100%まで飛んでいた。
+    // 完了枚数をアトミックに数え、各ワーカーが自分の完了時に通知する。
+    let completed = std::sync::atomic::AtomicUsize::new(0);
+    // 最初の1枚が終わるまでの無音区間（PDF解析・画像抽出）は数秒かかりうる。
+    // ここで画面が完全に止まって見えるのを避けるため、開始時点の0%を先に通知する。
+    progress(0, total);
     let outcomes: Vec<Result<ImageOutcome, String>> = thread_pool.install(|| {
         use rayon::prelude::*;
         candidates
             .par_iter()
             .enumerate()
-            .map(|(index, image)| process_image(index + 1, image, &doc, &opts, &totals))
+            .map(|(index, image)| {
+                let outcome = process_image(index + 1, image, &doc, &opts, &totals);
+                let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                progress(done, total);
+                outcome
+            })
             .collect()
     });
     if args.timing {
         use std::sync::atomic::Ordering;
         eprintln!(
-            "{}\n  timing: decode={}ms composite={}ms ops={}ms g4={}ms pixels={} ({:.2} Mpx)",
+            "{}\n  timing: collect={}ms decode={}ms composite={}ms ops={}ms g4={}ms pixels={} ({:.2} Mpx)",
             pipeline::timing::report(),
+            collect_ms,
             totals.decode_ms.load(Ordering::Relaxed),
             totals.composite_ms.load(Ordering::Relaxed),
             totals.ops_ms.load(Ordering::Relaxed),
@@ -682,7 +717,6 @@ fn process_file(
 
     let mut replaced: Vec<ObjectId> = Vec::with_capacity(candidates.len());
     for (position, outcome) in outcomes.into_iter().enumerate() {
-        progress(position + 1, total);
         let image = &candidates[position];
         let outcome = match outcome {
             Ok(outcome) => outcome,
@@ -732,6 +766,243 @@ fn process_file(
     Ok(stats)
 }
 
+/// 全ページ画像化のusage（`dpo rasterize`）。
+fn rasterize_usage() -> ! {
+    eprintln!(
+        "usage: dpo rasterize [options] FILE.pdf...\n\
+         \x20 --output-dir DIR   出力先フォルダ\n\
+         \x20 --dpi 200|300|400  解像度（既定 300）\n\
+         \x20 --workers 1|2|4    並列数（既定 2）\n\
+         \x20 --format png|tif   出力形式（既定 png）\n\
+         \x20 --tiles PX         1bit PNGをPX画素の正方形タイルへ分割し manifest.json を出力\n\
+         \x20 --progress         進捗を stderr へ JSON で出す\n\
+         \x20 --log-dir DIR      処理ログの保存先（既定は出力先→入力先フォルダ）\n\
+         \x20 --log-fallback-dir DIR  処理ログを保存できないときの代替先\n\
+         \x20 --fullname NAME    処理ログへ記録する氏名\n\
+         \x20 --version          版数を表示"
+    );
+    std::process::exit(2)
+}
+
+/// `dpo rasterize` — `app/rasterize.py` の置き換え。
+///
+/// stdout は Python版と同じ `{"results": [...]}` を返す（gui が解釈する）。
+fn run_rasterize(argv: &[String]) {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut options = rasterize::RasterizeOptions::default();
+    let mut output_dir: Option<PathBuf> = None;
+    let mut log_dir: Option<PathBuf> = None;
+    let mut log_fallback_dir: Option<PathBuf> = None;
+    let mut fullname = String::new();
+    let mut show_progress = false;
+    let mut it = argv.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || it.next().cloned().unwrap_or_else(|| rasterize_usage());
+        match arg.as_str() {
+            "--output-dir" => output_dir = Some(PathBuf::from(value())),
+            "--progress" => show_progress = true,
+            "--log-dir" => log_dir = Some(PathBuf::from(value())),
+            "--log-fallback-dir" => log_fallback_dir = Some(PathBuf::from(value())),
+            "--fullname" => fullname = value(),
+            "--dpi" => {
+                let dpi: u32 = value().parse().unwrap_or_else(|_| rasterize_usage());
+                if !matches!(dpi, 200 | 300 | 400) {
+                    rasterize_usage();
+                }
+                options.dpi = dpi;
+            }
+            "--workers" => {
+                let workers: usize = value().parse().unwrap_or_else(|_| rasterize_usage());
+                if !matches!(workers, 1 | 2 | 4) {
+                    rasterize_usage();
+                }
+                options.workers = workers;
+            }
+            "--format" => {
+                let format = value();
+                if !matches!(format.as_str(), "png" | "tif") {
+                    rasterize_usage();
+                }
+                options.format = format;
+            }
+            "--tiles" => {
+                let tiles: u32 = value().parse().unwrap_or_else(|_| rasterize_usage());
+                options.tile_size = Some(tiles);
+            }
+            "--version" | "-V" => {
+                println!("{VERSION}");
+                std::process::exit(0)
+            }
+            "-h" | "--help" => rasterize_usage(),
+            other => {
+                if other.starts_with("--") {
+                    rasterize_usage()
+                }
+                inputs.push(PathBuf::from(other));
+            }
+        }
+    }
+    if inputs.is_empty() {
+        rasterize_usage();
+    }
+
+    let mut results: Vec<String> = Vec::new();
+    let mut failures: Vec<(String, String)> = Vec::new();
+    let progress = ProgressEmitter {
+        enabled: show_progress,
+    };
+    // 最適化と同じ処理ログ（Shift_JIS CSV）へ記録する。
+    // rasterize は dpi が「解像度」そのものなので、そのまま dpi 列に入れる。
+    let mut processing_log = ProcessingLog::new(
+        log_dir,
+        log_fallback_dir,
+        output_dir.clone(),
+        inputs[0].clone(),
+        VERSION,
+        &fullname,
+        options.dpi,
+        show_progress,
+    );
+    let total_files = inputs.len();
+    processing_log.write_run_start(total_files);
+    let run_started = Instant::now();
+    for (index, source) in inputs.iter().enumerate() {
+        let file_number = index + 1;
+        let name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        progress.emit(
+            "file_start",
+            &[("name", name.clone()), ("mode", "rasterize".to_string())],
+            &[("file", file_number as i64), ("total_files", total_files as i64)],
+        );
+        let file_started = Instant::now();
+        let progress_cb = std::sync::Mutex::new(|current: usize, total: usize| {
+            let fraction = if total > 0 {
+                current as f64 / total as f64
+            } else {
+                0.0
+            };
+            progress.emit(
+                "progress",
+                &[
+                    ("name", name.clone()),
+                    ("mode", "rasterize".to_string()),
+                    (
+                        "message",
+                        if total > 0 {
+                            format!("ページ {current}/{total} を画像化中")
+                        } else {
+                            "ページを画像化中".to_string()
+                        },
+                    ),
+                ],
+                &[
+                    ("file", file_number as i64),
+                    ("total_files", total_files as i64),
+                    ("image", current as i64),
+                    ("total_images", total as i64),
+                    ("fraction", (fraction * 10000.0).round() as i64),
+                ],
+            );
+        });
+        let progress_cb = &progress_cb;
+        match rasterize::rasterize_pdf(source, output_dir.as_deref(), &options, &move |c, t| {
+            let callback = progress_cb.lock().unwrap_or_else(|e| e.into_inner());
+            callback(c, t);
+        }) {
+            Ok(result) => {
+                let elapsed = file_started.elapsed().as_secs_f64();
+                // 画像化は「全ページを変換した」ので converted=pages、total_images=pages。
+                // bytes_after は出力フォルダー合計ではなく 0（複数ファイル出力のため）。
+                processing_log.write_file_row(
+                    source,
+                    "ok",
+                    "",
+                    result.pages,
+                    result.pages,
+                    0,
+                    0,
+                    0,
+                    elapsed,
+                );
+                results.push(format!(
+                    "{{\"input\": \"{}\", \"output_dir\": \"{}\", \"pages\": {}, \"format\": \"{}\", \
+                     \"tile_size\": {}, \"workers\": {}, \"elapsed_sec\": {:.1}}}",
+                    json_escape(&result.input.display().to_string()),
+                    json_escape(&result.output_dir.display().to_string()),
+                    result.pages,
+                    json_escape(&result.format),
+                    match result.tile_size {
+                        Some(size) => size.to_string(),
+                        None => "null".to_string(),
+                    },
+                    result.workers,
+                    elapsed
+                ));
+                progress.emit(
+                    "file_done",
+                    &[("name", name.clone()), ("mode", "rasterize".to_string())],
+                    &[("file", file_number as i64), ("total_files", total_files as i64)],
+                );
+            }
+            Err(error) => {
+                let elapsed = file_started.elapsed().as_secs_f64();
+                processing_log.write_file_row(source, "error", &error, 0, 0, 0, 0, 0, elapsed);
+                failures.push((source.display().to_string(), error));
+            }
+        }
+    }
+    processing_log.write_run_done(
+        total_files,
+        total_files - failures.len(),
+        failures.len(),
+        run_started.elapsed().as_secs_f64(),
+        &failures,
+    );
+
+    let failure_json: Vec<String> = failures
+        .iter()
+        .map(|(input, error)| {
+            format!(
+                "{{\"input\": \"{}\", \"error\": \"{}\"}}",
+                json_escape(input),
+                json_escape(error)
+            )
+        })
+        .collect();
+    // Python版と同じく stdout は ASCII のみ（Windows PowerShell 5.1 の文字化け回避）。
+    let payload = format!(
+        "{{\"results\": [{}], \"failures\": [{}]}}",
+        results.join(", "),
+        failure_json.join(", ")
+    );
+    println!("{}", ascii_escape(&payload));
+    if !failures.is_empty() {
+        for (input, error) in &failures {
+            eprintln!("エラー: {input}: {error}");
+        }
+        std::process::exit(1);
+    }
+}
+
+/// 非ASCII文字を `\uXXXX` へ落として stdout を ASCII のみにする。
+fn ascii_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
 fn json_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     for ch in value.chars() {
@@ -766,7 +1037,11 @@ impl ProgressEmitter {
             line.push_str(&format!(", \"{key}\": {value}"));
         }
         line.push('}');
+        // stderr はパイプへリダイレクトされると行バッファーではなくブロック
+        // バッファーになる。明示的に flush しないとイベントが 4KB 溜まるまで
+        // GUI へ届かず、ゲージが固まって見える（実測で 0% のまま待たされた）。
         eprintln!("{line}");
+        let _ = std::io::stderr().flush();
     }
 }
 
@@ -776,6 +1051,13 @@ fn main() {
     if !std::arch::is_x86_feature_detected!("avx2") {
         eprintln!("エラー: このバイナリはAVX2(x86-64-v3)対応CPUが必要です");
         std::process::exit(1);
+    }
+    // サブコマンド: `dpo rasterize ...` は全ページ画像化（旧 Rasterize.exe 相当）。
+    // 引数なしの従来動作は最適化のままなので gui.ps1 は無変更で済む。
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("rasterize") {
+        run_rasterize(&raw[1..]);
+        return;
     }
     let args = parse_args();
     if args.inputs.is_empty() {
@@ -816,7 +1098,9 @@ fn main() {
 
         let file_started = Instant::now();
         let target = output_path(source, args.output_dir.as_deref());
-        let mut progress_cb = |current: usize, total: usize| {
+        // 進捗はrayonのワーカースレッドから並行に飛んでくるので、
+        // クロージャをMutexで包んでSyncにする（stderrへの書き込みも直列化される）。
+        let progress_cb = std::sync::Mutex::new(|current: usize, total: usize| {
             let fraction = if total > 0 {
                 current as f64 / total as f64
             } else {
@@ -836,9 +1120,13 @@ fn main() {
                     ("fraction", (fraction * 10000.0).round() as i64),
                 ],
             );
-        };
+        });
+        let progress_cb = &progress_cb;
 
-        match process_file(source, &args, &mut progress_cb) {
+        match process_file(source, &args, &move |current, total| {
+            let callback = progress_cb.lock().unwrap_or_else(|e| e.into_inner());
+            callback(current, total);
+        }) {
             Ok(stats) => {
                 let elapsed = file_started.elapsed().as_secs_f64();
                 results.push(format!(
@@ -923,4 +1211,51 @@ fn main() {
         results.join(", "),
         failure_json.join(", ")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_g4_bytes(pixels: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let writer = VecWriter::with_capacity(width * height / 8 + 64);
+        let mut encoder = Encoder::new(writer);
+        let mut line = Vec::with_capacity(width);
+        for y in 0..height {
+            line.clear();
+            line.extend(pixels[y * width..(y + 1) * width].iter().map(|&pixel| {
+                if pixel == 0 { Color::Black } else { Color::White }
+            }));
+            encoder
+                .encode_line(line.iter().copied(), width as u32)
+                .expect("VecWriter is infallible");
+        }
+        encoder.finish().expect("VecWriter is infallible").finish()
+    }
+
+    #[test]
+    fn packed_g4_matches_byte_pixel_stream() {
+        let mut state = 0x6c29_0da4_5e81_b3f7u64;
+        for (width, height) in [(1, 1), (63, 2), (64, 3), (65, 5), (200, 3)] {
+            let words = (width + 63) / 64;
+            let mut pixels = vec![1u8; width * height];
+            let mut black_bits = vec![0u64; words * height];
+            for y in 0..height {
+                for x in 0..width {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    if state & 1 == 0 {
+                        pixels[y * width + x] = 0;
+                        black_bits[y * words + x / 64] |= 1u64 << (x % 64);
+                    }
+                }
+            }
+            assert_eq!(
+                encode_g4(&black_bits, width, height),
+                encode_g4_bytes(&pixels, width, height),
+                "dimensions {width}x{height}"
+            );
+        }
+    }
 }

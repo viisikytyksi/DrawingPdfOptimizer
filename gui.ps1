@@ -9,19 +9,21 @@ Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $appRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$pythonExe = Join-Path $appRoot "runtime\python.exe"
-$cliScript = Join-Path $appRoot "app\cli.py"
+# 本体は Rust 実装（native/dpo）を配布フォルダー直下の dpo.exe として同梱する。
+# Python ランタイムは不要。開発時はビルド成果物へフォールバックする。
+$engineExe = Join-Path $appRoot "dpo.exe"
+if (-not (Test-Path -LiteralPath $engineExe -PathType Leaf)) {
+    $devExe = Join-Path $appRoot "native\dpo\target\release\dpo.exe"
+    if (Test-Path -LiteralPath $devExe -PathType Leaf) { $engineExe = $devExe }
+}
 $script:process = $null
 $script:stderrBuffer = [System.Text.StringBuilder]::new()
 
-# Read version from version.py
+# Read version from the engine itself (dpo --version)
 $appVersion = "0.0.0"
 try {
-    $versionFile = Join-Path $appRoot "app\version.py"
-    $versionLine = Get-Content $versionFile -Raw -Encoding UTF8
-    if ($versionLine -match '__version__\s*=\s*["'']([^"'']+)["'']') {
-        $appVersion = $Matches[1]
-    }
+    $appVersion = (& $engineExe --version 2>$null | Select-Object -First 1)
+    if ([string]::IsNullOrWhiteSpace($appVersion)) { $appVersion = "0.0.0" }
 } catch {
     $appVersion = "0.0.0"
 }
@@ -165,7 +167,7 @@ $sharpen = New-Object System.Windows.Forms.CheckBox
 $sharpen.Text = "線を明瞭化"
 $sharpen.Location = New-Object System.Drawing.Point(520, 25)
 $sharpen.AutoSize = $true
-$sharpen.Checked = $true
+$sharpen.Checked = $false
 $settings.Controls.Add($sharpen)
 
 $contrastLabel = New-Object System.Windows.Forms.Label
@@ -301,6 +303,28 @@ $script:logWarnPath = ""
 $script:logWarnError = ""
 $script:logMovedPath = ""
 $script:fileErrors = @()
+$script:sawProgress = $false
+$script:runWatch = $null
+$script:asyncPending = $null
+$script:asyncBuffer = New-Object byte[] 65536
+$script:asyncCarry = ""
+
+# 進捗が1件も来ていない間は「不確定（Marquee）」で見せる。
+# 実進捗が来たら Blocks に切り替える。理由: 起動直後はPDF解析と画像抽出で
+# 数秒〜十数秒かかり、その間0%で固定されると「固まった」と誤解される。
+# 不正確な determinate を出すより、不確定表示の方が待ち時間の過大評価を避けられる。
+$script:setBusy = {
+    param([bool]$busy)
+    if ($busy) {
+        $script:sawProgress = $false
+        $progress.Style = "Marquee"
+        $progress.MarqueeAnimationSpeed = 40
+    } else {
+        $progress.MarqueeAnimationSpeed = 0
+        $progress.Style = "Blocks"
+        $progress.Value = 0
+    }
+}
 
 $script:progressLine = { param([string]$line)
     if ([string]::IsNullOrWhiteSpace($line)) { return }
@@ -308,21 +332,40 @@ $script:progressLine = { param([string]$line)
         $ev = $line | ConvertFrom-Json
         switch ($ev.type) {
             "file_start" {
-                $statusLabel.Text = "[$($ev.file)/$($ev.total_files)] $($ev.name) を読み込み中..."
+                # ファイル読み込み中はまだ実進捗が無いので Marquee のまま。
+                if (-not $script:sawProgress) {
+                    $statusLabel.Text = "[$($ev.file)/$($ev.total_files)] $($ev.name) を読み込み中..."
+                }
             }
             "progress" {
-                $fileFrac = ($ev.file - 1 + $ev.fraction) / $ev.total_files
-                $progress.Style = "Blocks"
-                $progress.Value = [int]($fileFrac * 100)
-                $imgInfo = if ($ev.total_images -gt 0) { " 画像 $([Math]::Min($ev.image + 1, $ev.total_images))/$($ev.total_images)" } else { "" }
-                $statusLabel.Text = "[$($ev.file)/$($ev.total_files)] $($ev.name): $($ev.message)$imgInfo"
+                # ここで初めて確定進捗に切り替える。
+                if (-not $script:sawProgress) {
+                    $script:sawProgress = $true
+                    $progress.MarqueeAnimationSpeed = 0
+                    $progress.Style = "Blocks"
+                }
+                # fraction はエンジン側で 0..10000（1万分率）で来る。
+                # ファイル内の進捗(0..1)へ直してから、ファイル全体の進捗へ足す。
+                $inner = [double]$ev.fraction / 10000.0
+                $fileFrac = ($ev.file - 1 + $inner) / $ev.total_files
+                # [int] は四捨五入するので切り捨てにする（実際の進み具合より先へ行かせない）。
+                $value = [int][Math]::Floor($fileFrac * 100)
+                # 100%はfile_doneまで取っておく（完了前に100%で止まって見えるのを防ぐ）。
+                if ($value -ge 100 -and $inner -lt 1.0) { $value = 99 }
+                if ($value -gt $progress.Value) { $progress.Value = $value }
+                # $ev.message には "画像 N/M を処理中" が入っているので二重に付けない。
+                $statusLabel.Text = "[$($ev.file)/$($ev.total_files)] $($ev.name): $($ev.message)"
             }
             "file_done" {
                 $fileFrac = $ev.file / $ev.total_files
+                $progress.MarqueeAnimationSpeed = 0
+                $progress.Style = "Blocks"
                 $progress.Value = [int]($fileFrac * 100)
                 $statusLabel.Text = "[$($ev.file)/$($ev.total_files)] $($ev.name) 完了"
             }
             "all_done" {
+                $progress.MarqueeAnimationSpeed = 0
+                $progress.Style = "Blocks"
                 $progress.Value = 100
             }
             "file_error" {
@@ -345,29 +388,68 @@ $script:progressLine = { param([string]$line)
 }
 
 $timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 250
+$timer.Interval = 200
+# stderr は ReadAsync で「読める分だけ」読む。
+# - ReadLine() は行が届くまでブロックし、UIスレッドが止まって「固まる」。
+# - Peek() も使えない（リダイレクトされたパイプでは、実測で7秒間に1行しか読めなかった）。
+# - 背景スレッド（[ThreadStart] へのスクリプトブロック変換）も使えない
+#   （PowerShell 5.1 ではスレッド本体が実行されず、終了時に exit code 2 になる）。
+# ReadAsync は完了していなければ待たずに戻るので、UIスレッドでも固まらない。
 $timer.Add_Tick({
-    # Read available stderr lines for progress
-    if ($script:process -and -not $script:process.StandardError.EndOfStream) {
-        while (-not $script:process.StandardError.EndOfStream) {
-            $line = $script:process.StandardError.ReadLine()
-            if ($null -eq $line) { break }
-            $progressLine.Invoke($line)
+    if ($script:process) {
+        if ($script:asyncPending -and $script:asyncPending.IsCompleted) {
+            $count = 0
+            try { $count = $script:asyncPending.Result } catch { $count = 0 }
+            $script:asyncPending = $null
+            if ($count -gt 0) {
+                $text = [System.Text.Encoding]::UTF8.GetString($script:asyncBuffer, 0, $count)
+                $script:asyncCarry += $text
+                # 改行で区切れた分だけ処理する（途中で切れた行は次回へ持ち越す）。
+                while ($true) {
+                    $index = $script:asyncCarry.IndexOf("`n")
+                    if ($index -lt 0) { break }
+                    $line = $script:asyncCarry.Substring(0, $index).TrimEnd("`r")
+                    $script:asyncCarry = $script:asyncCarry.Substring($index + 1)
+                    if ($line) { $progressLine.Invoke($line) }
+                }
+            }
+        }
+        if ($script:process -and -not $script:process.HasExited -and -not $script:asyncPending) {
+            try {
+                $script:asyncPending = $script:process.StandardError.BaseStream.ReadAsync(
+                    $script:asyncBuffer, 0, $script:asyncBuffer.Length)
+            } catch {}
         }
     }
     if ($script:process -and $script:process.HasExited) {
         $timer.Stop()
-        # Drain remaining stderr
-        while (-not $script:process.StandardError.EndOfStream) {
-            $line = $script:process.StandardError.ReadLine()
-            if ($null -eq $line) { break }
-            $progressLine.Invoke($line)
+        # 終了後は残りを全部読む（プロセス終了後はブロックしない）。
+        try {
+            $rest = $script:process.StandardError.ReadToEnd()
+        } catch { $rest = "" }
+        $script:asyncCarry += $rest
+        foreach ($line in ($script:asyncCarry -split "`n")) {
+            $trimmed = $line.TrimEnd("`r")
+            if ($trimmed) { $progressLine.Invoke($trimmed) }
         }
+        $script:asyncCarry = ""
         $progress.Style = "Blocks"
         $progress.Value = 100
         $stdout = $script:process.StandardOutput.ReadToEnd()
         $stderr = $script:process.StandardError.ReadToEnd()
         $exitCode = $script:process.ExitCode
+        # 処理時間はGUI側のストップウォッチで測る（エンジンはファイル単位の
+        # 経過秒しか返さないため、複数ファイルの総時間はここでしか分からない）。
+        $elapsedText = ""
+        if ($script:runWatch) {
+            $script:runWatch.Stop()
+            $seconds = $script:runWatch.Elapsed.TotalSeconds
+            $elapsedText = if ($seconds -ge 60) {
+                "{0}分{1:N0}秒" -f [Math]::Floor($seconds / 60), ($seconds % 60)
+            } else {
+                "{0:N1}秒" -f $seconds
+            }
+        }
         $startButton.Enabled = $true
         $cancelButton.Enabled = $false
         $script:process.Dispose()
@@ -379,6 +461,7 @@ $timer.Add_Tick({
             if (-not $errText) {
                 $errText = if ($script:fileErrors.Count -gt 0) { $script:fileErrors -join "`n" } else { "不明なエラー" }
             }
+            if ($elapsedText) { $errText = "$errText`n`n処理時間: $elapsedText" }
             [System.Windows.Forms.MessageBox]::Show($errText, "図面PDF 画像2値化 v$appVersion", "OK", "Error")
             return
         }
@@ -390,7 +473,9 @@ $timer.Add_Tick({
             $after = ($results | Measure-Object -Property bytes_after -Sum).Sum
             $percent = if ($before -gt 0) { [Math]::Round((1 - $after / $before) * 100) } else { 0 }
             $statusLabel.Text = "完了: $($results.Count)ファイル、$converted 画像を2値化"
+            $elapsedLine = if ($elapsedText) { "処理時間: $elapsedText" } else { "" }
             $message = "$($results.Count)ファイルを保存しました。`n2値化した画像: $converted`n容量: $([Math]::Round($before / 1MB, 1)) MB → $([Math]::Round($after / 1MB, 1)) MB（$percent%削減）"
+            if ($elapsedLine) { $message = "$message`n$elapsedLine" }
             $warnings = @()
             if ($script:fileErrors.Count -gt 0) {
                 $warnings += "【失敗】$($script:fileErrors.Count)件のファイルを処理できませんでした。`n" + (($script:fileErrors | ForEach-Object { "・$_" }) -join "`n")
@@ -429,21 +514,21 @@ $startAction = {
     $script:fileErrors = @()
     $script:logDest = Resolve-LogDest
 
-    $arguments = @((Quote-Argument $cliScript), "--progress",
+    $arguments = @("--progress",
         "--log-dir", (Quote-Argument $script:logDest),
         "--log-fallback-dir", (Quote-Argument $appRoot),
         "--fullname", (Quote-Argument $script:userFullname),
         "--dpi", $dpiCombo.SelectedItem, "--contrast", ($contrastTrack.Value / 100.0), "--threshold", $thresholdTrack.Value)
     if ($outputText.Text) { $arguments += @("--output-dir", (Quote-Argument $outputText.Text)) }
     if (-not $autoContrast.Checked) { $arguments += "--no-auto-contrast" }
-    if (-not $sharpen.Checked) { $arguments += "--no-sharpen" }
+    if ($sharpen.Checked) { $arguments += "--sharpen" }
     if ($includeSmall.Checked) { $arguments += "--include-small" }
     if ($denoise.Checked) { $arguments += "--denoise" }
     if (-not $stripMetadata.Checked) { $arguments += "--keep-metadata" }
     foreach ($file in $fileList.Items) { $arguments += Quote-Argument ([string]$file) }
 
     $info = New-Object System.Diagnostics.ProcessStartInfo
-    $info.FileName = $pythonExe
+    $info.FileName = $engineExe
     $info.Arguments = $arguments -join " "
     $info.WorkingDirectory = $appRoot
     $info.UseShellExecute = $false
@@ -457,9 +542,14 @@ $startAction = {
     [void]$script:process.Start()
     $startButton.Enabled = $false
     $cancelButton.Enabled = $true
-    $progress.Style = "Blocks"
-    $progress.Value = 0
+    # 起動直後は実進捗が無いので Marquee（不確定）で見せる。
+    # 最初の progress イベントで Blocks（確定）へ切り替わる。
+    $script:setBusy.Invoke($true)
+    $script:runWatch = [System.Diagnostics.Stopwatch]::StartNew()
     $statusLabel.Text = "PDFを読み込み中..."
+    # stderr の読み取りは $timer が ReadAsync で行う（詳細は $timer.Add_Tick のコメント）。
+    $script:asyncPending = $null
+    $script:asyncCarry = ""
     $timer.Start()
 }
 $startButton.Add_Click($startAction)
@@ -487,7 +577,8 @@ if ($script:autoStart) {
 }
 
 if ($env:DRAWING_PDF_OPTIMIZER_SMOKE_TEST -eq "1") {
-    $smokeResult = "gui=ok files=$($fileList.Items.Count) autostart=$script:autoStart"
+    if ($sharpen.Checked) { throw "線を明瞭化は既定オフである必要があります。" }
+    $smokeResult = "gui=ok files=$($fileList.Items.Count) autostart=$script:autoStart sharpen=$($sharpen.Checked)"
     if ($env:DRAWING_PDF_OPTIMIZER_SMOKE_RESULT) {
         [System.IO.File]::WriteAllText(
             $env:DRAWING_PDF_OPTIMIZER_SMOKE_RESULT,

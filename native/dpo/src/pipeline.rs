@@ -13,6 +13,7 @@ pub mod timing {
     pub static SUBTRACT: AtomicU64 = AtomicU64::new(0);
     pub static AUTOCONTRAST: AtomicU64 = AtomicU64::new(0);
     pub static CONTRAST: AtomicU64 = AtomicU64::new(0);
+    pub static TONE_MAP: AtomicU64 = AtomicU64::new(0);
     pub static UNSHARP: AtomicU64 = AtomicU64::new(0);
     pub static OTSU: AtomicU64 = AtomicU64::new(0);
     pub static BINARIZE: AtomicU64 = AtomicU64::new(0);
@@ -30,12 +31,13 @@ pub mod timing {
 
     pub fn report() -> String {
         format!(
-            "pipeline: resize={}ms blur={}ms subtract={}ms autocontrast={}ms contrast={}ms unsharp={}ms otsu={}ms binarize={}ms despeckle={}ms resize_reduce={}ms resize_h={}ms resize_v={}ms unsharp_blur={}ms gray={}ms",
+            "pipeline: resize={}ms blur={}ms subtract={}ms autocontrast={}ms contrast={}ms tone_map={}ms unsharp={}ms otsu={}ms binarize={}ms despeckle={}ms resize_reduce={}ms resize_h={}ms resize_v={}ms unsharp_blur={}ms gray={}ms",
             RESIZE.load(Ordering::Relaxed),
             BLUR.load(Ordering::Relaxed),
             SUBTRACT.load(Ordering::Relaxed),
             AUTOCONTRAST.load(Ordering::Relaxed),
             CONTRAST.load(Ordering::Relaxed),
+            TONE_MAP.load(Ordering::Relaxed),
             UNSHARP.load(Ordering::Relaxed),
             OTSU.load(Ordering::Relaxed),
             BINARIZE.load(Ordering::Relaxed),
@@ -71,11 +73,12 @@ impl Default for Options {
             dpi: 300,
             auto_contrast: true,
             contrast: 1.15,
-            sharpen: true,
+            sharpen: false,
             denoise: true,
             min_long_side: MIN_LONG_SIDE,
             min_pixels: MIN_PIXELS,
-            resize_filter: ResizeFilter::Lanczos3,
+            // 既定は bilinear（高速）。--resize lanczos で Pillow 互換の Lanczos3 を選べる。
+            resize_filter: ResizeFilter::Bilinear,
         }
     }
 }
@@ -248,60 +251,6 @@ fn blur_passes(src: &[u8], w: usize, h: usize, fr: f32, passes: usize) -> Vec<u8
     res
 }
 
-/// 半径25のぼかしを縮小解像度で計算する高速版。
-/// factorで縮めてbox blurを掛け、bilinearで元サイズへ戻す。
-/// 背景抽出は低周波成分なので、4倍縮小でも結果はぼかし半径の中身としてほぼ一致する。
-pub fn gaussian_blur_downscaled(src: &[u8], w: usize, h: usize, radius: f32, factor: usize) -> Vec<u8> {
-    // 小さい画像や縮小後に幅が細る画像では近似の効率が悪いので全解像度で行う。
-    if factor > 1 && w.min(h) / factor >= 16 {
-        let (small, sw, sh) = reduce_plane(src, w as u32, h as u32, factor as u32, 1);
-        let small_blur = blur_passes(&small, sw as usize, sh as usize, gaussian_blur_radius(radius, 3), 3);
-        upsample_bilinear(&small_blur, sw as usize, sh as usize, w, h)
-    } else {
-        gaussian_blur(src, w, h, radius)
-    }
-}
-
-/// bilinearで src(sw×sh) を tw×th に拡大する。エッジは0〜w-1にclamp。
-fn upsample_bilinear(src: &[u8], sw: usize, sh: usize, tw: usize, th: usize) -> Vec<u8> {
-    use rayon::prelude::*;
-    let sx = sw as f64 / tw as f64;
-    let sy = sh as f64 / th as f64;
-    let fx: Vec<(usize, usize, f64)> = (0..tw)
-        .map(|x| lerp_weights(x, sw, sx))
-        .collect();
-    let fy: Vec<(usize, usize, f64)> = (0..th)
-        .map(|y| lerp_weights(y, sh, sy))
-        .collect();
-    let mut out = vec![0u8; tw * th];
-    out.par_chunks_mut(tw)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let (y0, y1, wy) = fy[y];
-            let row0 = &src[y0 * sw..y0 * sw + sw];
-            let row1 = &src[y1 * sw..y1 * sw + sw];
-            for (x, slot) in row.iter_mut().enumerate() {
-                let (x0, x1, wx) = fx[x];
-                let a = row0[x0] as f64;
-                let b = row0[x1] as f64;
-                let c = row1[x0] as f64;
-                let d = row1[x1] as f64;
-                let v = (a * (1.0 - wy) + c * wy) * (1.0 - wx) + (b * (1.0 - wy) + d * wy) * wx;
-                *slot = v.round().clamp(0.0, 255.0) as u8;
-            }
-        });
-    out
-}
-
-/// 1次元のbilinear補間に使う (中心を含む下側の座標, 側の座標, 微小距離)
-fn lerp_weights(out: usize, in_len: usize, scale: f64) -> (usize, usize, f64) {
-    let center = (out as f64 + 0.5) * scale - 0.5;
-    let clamped = center.clamp(0.0, (in_len - 1) as f64);
-    let lower = clamped.floor() as usize;
-    let upper = (lower + 1).min(in_len - 1);
-    (lower, upper, clamped - lower as f64)
-}
-
 /// `ImageChops.subtract(gray, background, offset=128)` (8-bit, scale=1).
 pub fn subtract_offset(a: &[u8], b: &[u8], offset: i32) -> Vec<u8> {
     use rayon::prelude::*;
@@ -313,18 +262,50 @@ pub fn subtract_offset(a: &[u8], b: &[u8], offset: i32) -> Vec<u8> {
 
 /// `ImageOps.autocontrast(image, cutoff=0.5)` (PIL/ImageOps.py, Pillow 12.x).
 pub fn autocontrast(src: &[u8], cutoff: (f32, f32)) -> Vec<u8> {
-    let mut h = [0u64; 256];
-    for &v in src {
-        h[v as usize] += 1;
+    let histogram = gray_histogram(src);
+    let lut = autocontrast_lut(&histogram, cutoff);
+    apply_lut(src, &lut)
+}
+
+/// `ImageEnhance.Contrast(image).enhance(factor)` on an "L" image.
+pub fn contrast_enhance(src: &[u8], factor: f32) -> Vec<u8> {
+    let histogram = gray_histogram(src);
+    let lut = contrast_lut(&histogram, src.len() as u64, factor);
+    apply_lut(src, &lut)
+}
+
+/// Apply auto-contrast and contrast enhancement with one full-image mapping pass.
+/// The adjusted histogram gives the exact integer mean needed by Pillow's blend.
+fn autocontrast_and_contrast(src: &[u8], cutoff: (f32, f32), factor: f32) -> Vec<u8> {
+    let histogram = gray_histogram(src);
+    let auto_lut = autocontrast_lut(&histogram, cutoff);
+    let mut adjusted_histogram = [0u64; 256];
+    for (value, &count) in histogram.iter().enumerate() {
+        adjusted_histogram[auto_lut[value] as usize] += count;
     }
-    let n: u64 = src.len() as u64;
+    let contrast_lut = contrast_lut(&adjusted_histogram, src.len() as u64, factor);
+    let combined_lut = std::array::from_fn(|value| contrast_lut[auto_lut[value] as usize]);
+    apply_lut(src, &combined_lut)
+}
+
+fn gray_histogram(src: &[u8]) -> [u64; 256] {
+    let mut histogram = [0u64; 256];
+    for &value in src {
+        histogram[value as usize] += 1;
+    }
+    histogram
+}
+
+fn autocontrast_lut(histogram: &[u64; 256], cutoff: (f32, f32)) -> [u8; 256] {
+    let mut clipped = *histogram;
+    let n: u64 = clipped.iter().sum();
     let mut cut = (n as f64 * cutoff.0 as f64 / 100.0).floor() as u64;
-    for lo in 0..256 {
-        if cut > h[lo] {
-            cut -= h[lo];
-            h[lo] = 0;
+    for count in clipped.iter_mut() {
+        if cut > *count {
+            cut -= *count;
+            *count = 0;
         } else {
-            h[lo] -= cut;
+            *count -= cut;
             cut = 0;
         }
         if cut == 0 {
@@ -332,65 +313,53 @@ pub fn autocontrast(src: &[u8], cutoff: (f32, f32)) -> Vec<u8> {
         }
     }
     let mut cut = (n as f64 * cutoff.1 as f64 / 100.0).floor() as u64;
-    for hi in (0..256).rev() {
-        if cut > h[hi] {
-            cut -= h[hi];
-            h[hi] = 0;
+    for count in clipped.iter_mut().rev() {
+        if cut > *count {
+            cut -= *count;
+            *count = 0;
         } else {
-            h[hi] -= cut;
+            *count -= cut;
             cut = 0;
         }
         if cut == 0 {
             break;
         }
     }
-    let mut lo = 0usize;
-    for i in 0..256 {
-        if h[i] != 0 {
-            lo = i;
-            break;
-        }
-    }
-    let mut hi = 255usize;
-    for i in (0..256).rev() {
-        if h[i] != 0 {
-            hi = i;
-            break;
-        }
-    }
+    let lo = clipped.iter().position(|&count| count != 0).unwrap_or(0);
+    let hi = clipped.iter().rposition(|&count| count != 0).unwrap_or(255);
     if hi <= lo {
-        return src.to_vec();
+        return std::array::from_fn(|value| value as u8);
     }
     let scale = 255.0f64 / (hi - lo) as f64;
     let offset = -(lo as f64) * scale;
-    let mut lut = [0u8; 256];
-    for ix in 0..256 {
-        let v = (ix as f64 * scale + offset).trunc() as i64;
-        lut[ix] = v.clamp(0, 255) as u8;
-    }
-    use rayon::prelude::*;
-    src.par_iter().map(|&v| lut[v as usize]).collect()
+    std::array::from_fn(|value| {
+        let mapped = (value as f64 * scale + offset).trunc() as i64;
+        mapped.clamp(0, 255) as u8
+    })
 }
 
-/// `ImageEnhance.Contrast(image).enhance(factor)` on an "L" image:
-/// `Image.blend(degenerate, image, factor)` with `degenerate = mean`.
-pub fn contrast_enhance(src: &[u8], factor: f32) -> Vec<u8> {
-    let n = src.len() as f64;
-    let sum: f64 = src.iter().map(|&v| v as f64).sum();
-    let mean = (sum / n + 0.5).trunc() as i32;
+fn contrast_lut(histogram: &[u64; 256], n: u64, factor: f32) -> [u8; 256] {
+    let sum: f64 = histogram
+        .iter()
+        .enumerate()
+        .map(|(value, &count)| value as f64 * count as f64)
+        .sum();
+    let mean = (sum / n as f64 + 0.5).trunc() as i32;
+    std::array::from_fn(|value| {
+        let temp = mean as f32 + factor * (value as f32 - mean as f32);
+        if temp <= 0.0 {
+            0
+        } else if temp >= 255.0 {
+            255
+        } else {
+            temp as u8
+        }
+    })
+}
+
+fn apply_lut(src: &[u8], lut: &[u8; 256]) -> Vec<u8> {
     use rayon::prelude::*;
-    src.par_iter()
-        .map(|&v| {
-            let temp = mean as f32 + factor * (v as f32 - mean as f32);
-            if temp <= 0.0 {
-                0
-            } else if temp >= 255.0 {
-                255
-            } else {
-                temp as u8
-            }
-        })
-        .collect()
+    src.par_iter().map(|&value| lut[value as usize]).collect()
 }
 
 /// `ImageFilter.UnsharpMask(radius, percent, threshold)`:
@@ -417,16 +386,18 @@ pub fn unsharp_mask(src: &[u8], w: usize, h: usize, radius: f32, percent: i32, t
 }
 
 /// `engine.py::_otsu_threshold`
+/// Public single-channel entry point; the CLI reuses its pipeline histogram.
+#[allow(dead_code)]
 pub fn otsu_threshold(src: &[u8]) -> i32 {
-    let mut histogram = [0u64; 256];
-    for &v in src {
-        histogram[v as usize] += 1;
-    }
-    let total = src.len() as u64;
+    otsu_threshold_from_histogram(&gray_histogram(src))
+}
+
+fn otsu_threshold_from_histogram(histogram: &[u64; 256]) -> i32 {
+    let total: u64 = histogram.iter().sum();
     let weighted_total: u64 = histogram
         .iter()
         .enumerate()
-        .map(|(i, &c)| i as u64 * c)
+        .map(|(value, &count)| value as u64 * count)
         .sum();
     let mut background_weight: u64 = 0;
     let mut background_sum: u64 = 0;
@@ -444,8 +415,7 @@ pub fn otsu_threshold(src: &[u8]) -> i32 {
         }
         background_sum += threshold as u64 * count;
         let background_mean = background_sum as f64 / background_weight as f64;
-        let foreground_mean =
-            (weighted_total - background_sum) as f64 / foreground_weight as f64;
+        let foreground_mean = (weighted_total - background_sum) as f64 / foreground_weight as f64;
         let variance = (background_weight as f64 * foreground_weight as f64)
             * ((background_mean - foreground_mean) * (background_mean - foreground_mean));
         if variance > best_variance {
@@ -459,8 +429,8 @@ pub fn otsu_threshold(src: &[u8]) -> i32 {
 pub struct Binary {
     pub w: u32,
     pub h: u32,
-    /// one byte per pixel: 1 = white, 0 = black (Pillow mode "1" convention)
-    pub pixels: Vec<u8>,
+    /// Row-major 64-bit words; set bits are black, including after despeckling.
+    pub black_bits: Vec<u64>,
     pub threshold: i32,
 }
 
@@ -470,23 +440,31 @@ pub fn binarize_gray(mut gray: Vec<u8>, w: u32, h: u32, opts: &Options) -> Binar
     let (wu, hu) = (w as usize, h as usize);
 
     // background = gray.filter(GaussianBlur(radius=25)); gray = subtract(gray, background, 128)
-    // 半径25のblurは1/4解像度で計算して戻す（背景は低周波なので近似で十分）。
+    // 全解像度でぼかす。以前は1/4解像度の近似（gaussian_blur_downscaled）を使っていたが、
+    // 局所背景がずれてOtsu閾値が大きく動き、実図面で黒画素が約10倍になる画像があった
+    // （page6: Python 28,779 に対し 278,756）。速度より Python 版との一致を優先する。
     let t = std::time::Instant::now();
-    let background = gaussian_blur_downscaled(&gray, wu, hu, 25.0, 4);
+    let background = gaussian_blur(&gray, wu, hu, 25.0);
     timing::add(&timing::BLUR, t.elapsed());
     let t = std::time::Instant::now();
     gray = subtract_offset(&gray, &background, 128);
     timing::add(&timing::SUBTRACT, t.elapsed());
 
-    if opts.auto_contrast {
+    if opts.auto_contrast && opts.contrast != 1.0 {
         let t = std::time::Instant::now();
-        gray = autocontrast(&gray, (0.5, 0.5));
-        timing::add(&timing::AUTOCONTRAST, t.elapsed());
-    }
-    if opts.contrast != 1.0 {
-        let t = std::time::Instant::now();
-        gray = contrast_enhance(&gray, opts.contrast);
-        timing::add(&timing::CONTRAST, t.elapsed());
+        gray = autocontrast_and_contrast(&gray, (0.5, 0.5), opts.contrast);
+        timing::add(&timing::TONE_MAP, t.elapsed());
+    } else {
+        if opts.auto_contrast {
+            let t = std::time::Instant::now();
+            gray = autocontrast(&gray, (0.5, 0.5));
+            timing::add(&timing::AUTOCONTRAST, t.elapsed());
+        }
+        if opts.contrast != 1.0 {
+            let t = std::time::Instant::now();
+            gray = contrast_enhance(&gray, opts.contrast);
+            timing::add(&timing::CONTRAST, t.elapsed());
+        }
     }
     if opts.sharpen {
         let t = std::time::Instant::now();
@@ -495,114 +473,164 @@ pub fn binarize_gray(mut gray: Vec<u8>, w: u32, h: u32, opts: &Options) -> Binar
     }
 
     let t = std::time::Instant::now();
-    let threshold = otsu_threshold(&gray).clamp(0, 255);
+    let histogram = gray_histogram(&gray);
+    let threshold = otsu_threshold_from_histogram(&histogram).clamp(0, 255);
     timing::add(&timing::OTSU, t.elapsed());
     let t = std::time::Instant::now();
-    use rayon::prelude::*;
-    let mut pixels: Vec<u8> = gray
-        .par_iter()
-        .map(|&v| if v as i32 > threshold { 1 } else { 0 })
-        .collect();
-    let black = pixels.iter().filter(|&&p| p == 0).count();
-    let white = pixels.len() - black;
-    if black > white {
-        for p in pixels.iter_mut() {
-            *p ^= 1;
-        }
-    }
+    let black = histogram[..=threshold as usize].iter().sum::<u64>();
+    let invert = black > gray.len() as u64 - black;
+    let mut black_bits = pack_thresholded_gray(&gray, wu, hu, threshold as u8, invert);
     timing::add(&timing::BINARIZE, t.elapsed());
     if opts.denoise {
         let t = std::time::Instant::now();
-        despeckle(&mut pixels, wu, hu);
+        black_bits = despeckle_packed(black_bits, wu, hu);
         timing::add(&timing::DESPECKLE, t.elapsed());
     }
     Binary {
         w,
         h,
-        pixels,
+        black_bits,
         threshold,
     }
 }
 
-/// `engine.py::_despeckle`: drop black pixels that have fewer than
-/// `min_neighbours` black 8-neighbours (out-of-bounds counts as not black), then
-/// repeat with the 1-neighbour rule so pixels orphaned by the first pass go too.
-/// A 1px line keeps two neighbours along its run, so thin lines survive.
-///
-/// Bit-parallel: each row is packed into 64-bit words, and "at least two of the
-/// three neighbour rows have a black pixel here" is `(a & b) | (a & c) | (b & c)`,
-/// so a whole word of pixels is decided at once.
-pub fn despeckle(pixels: &mut [u8], w: usize, h: usize) {
-    despeckle_pass(pixels, w, h, 2);
-    despeckle_pass(pixels, w, h, 1);
-}
-
-fn despeckle_pass(pixels: &mut [u8], w: usize, h: usize, min_neighbours: u32) {
+fn pack_thresholded_gray(
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    threshold: u8,
+    invert: bool,
+) -> Vec<u64> {
     use rayon::prelude::*;
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    debug_assert_eq!(gray.len(), w * h);
+    let words = (w + 63) / 64;
+    let mut black_bits = vec![0u64; words * h];
+    black_bits
+        .par_chunks_mut(words)
+        .enumerate()
+        .for_each(|(y, row_bits)| {
+            let row = &gray[y * w..(y + 1) * w];
+            for (x, &value) in row.iter().enumerate() {
+                if (value <= threshold) ^ invert {
+                    row_bits[x / 64] |= 1u64 << (x % 64);
+                }
+            }
+        });
+    black_bits
+}
+/// Drop black pixels with fewer than two black 8-neighbours, then remove any
+/// pixels orphaned by that pass. The production path stays packed throughout.
+#[allow(dead_code)] // Public byte-pixel API; the CLI uses packed words directly.
+pub fn despeckle(pixels: &mut [u8], w: usize, h: usize) {
     if w == 0 || h == 0 {
         return;
     }
-    let words = (w + 63) / 64;
-    // black[y * words + i] has a bit set where that pixel is black.
-    let mut black = vec![0u64; words * h];
+    let black_bits = pack_black_pixels(pixels, w, h);
+    let black_bits = despeckle_packed(black_bits, w, h);
     for y in 0..h {
-        let row = &pixels[y * w..(y + 1) * w];
-        let out = &mut black[y * words..(y + 1) * words];
-        for (x, value) in row.iter().enumerate() {
-            if *value == 0 {
-                out[x / 64] |= 1u64 << (x % 64);
+        for x in 0..w {
+            let bit = (black_bits[y * ((w + 63) / 64) + x / 64] >> (x % 64)) & 1;
+            let pixel = &mut pixels[y * w + x];
+            if bit == 0 && *pixel == 0 {
+                *pixel = 1;
             }
         }
     }
+}
 
-    // Neighbour masks of one word: bit x = "the pixel there is black".
-    // `left`/`right` shift within the row, carrying across word boundaries.
-    let spread = |row: &[u64], index: usize| -> (u64, u64, u64) {
-        let word = row[index];
-        let left_carry = if index > 0 { row[index - 1] >> 63 } else { 0 };
-        let right_carry = if index + 1 < words {
-            row[index + 1] << 63
-        } else {
-            0
-        };
-        (
-            (word << 1) | left_carry,
-            word,
-            (word >> 1) | right_carry,
-        )
+#[allow(dead_code)]
+fn pack_black_pixels(pixels: &[u8], w: usize, h: usize) -> Vec<u64> {
+    use rayon::prelude::*;
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let words = (w + 63) / 64;
+    let mut black_bits = vec![0u64; words * h];
+    black_bits
+        .par_chunks_mut(words)
+        .enumerate()
+        .for_each(|(y, row_bits)| {
+            for (x, &value) in pixels[y * w..(y + 1) * w].iter().enumerate() {
+                if value == 0 {
+                    row_bits[x / 64] |= 1u64 << (x % 64);
+                }
+            }
+        });
+    black_bits
+}
+
+fn despeckle_packed(mut black_bits: Vec<u64>, w: usize, h: usize) -> Vec<u64> {
+    if w == 0 || h == 0 {
+        return black_bits;
+    }
+    let mut next = vec![0u64; black_bits.len()];
+    despeckle_pass_packed(&black_bits, &mut next, w, h, 2);
+    std::mem::swap(&mut black_bits, &mut next);
+    despeckle_pass_packed(&black_bits, &mut next, w, h, 1);
+    std::mem::swap(&mut black_bits, &mut next);
+    black_bits
+}
+
+fn spread_word(row: &[u64], index: usize, words: usize) -> (u64, u64, u64) {
+    let word = row[index];
+    let left_carry = if index > 0 { row[index - 1] >> 63 } else { 0 };
+    let right_carry = if index + 1 < words {
+        row[index + 1] << 63
+    } else {
+        0
     };
+    (
+        (word << 1) | left_carry,
+        word,
+        (word >> 1) | right_carry,
+    )
+}
 
-    let updated: Vec<Vec<u64>> = (0..h)
-        .into_par_iter()
-        .map(|y| {
-            let same = &black[y * words..(y + 1) * words];
+fn despeckle_pass_packed(
+    black_bits: &[u64],
+    updated: &mut [u64],
+    w: usize,
+    h: usize,
+    min_neighbours: u32,
+) {
+    use rayon::prelude::*;
+    let words = (w + 63) / 64;
+    updated
+        .par_chunks_mut(words)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let same = &black_bits[y * words..(y + 1) * words];
             let up = if y > 0 {
-                Some(&black[(y - 1) * words..y * words])
+                Some(&black_bits[(y - 1) * words..y * words])
             } else {
                 None
             };
             let down = if y + 1 < h {
-                Some(&black[(y + 1) * words..(y + 2) * words])
+                Some(&black_bits[(y + 1) * words..(y + 2) * words])
             } else {
                 None
             };
-            let mut row = vec![0u64; words];
             for index in 0..words {
-                let (same_left, _, same_right) = spread(same, index);
-                let (up_left, up_mid, up_right) = match up {
-                    Some(up) => spread(up, index),
-                    None => (0, 0, 0),
-                };
-                let (down_left, down_mid, down_right) = match down {
-                    Some(down) => spread(down, index),
-                    None => (0, 0, 0),
-                };
+                let (same_left, _, same_right) = spread_word(same, index, words);
+                let (up_left, up_mid, up_right) = up
+                    .map(|row| spread_word(row, index, words))
+                    .unwrap_or((0, 0, 0));
+                let (down_left, down_mid, down_right) = down
+                    .map(|row| spread_word(row, index, words))
+                    .unwrap_or((0, 0, 0));
                 let masks = [
-                    same_left, same_right, up_left, up_mid, up_right, down_left, down_mid,
+                    same_left,
+                    same_right,
+                    up_left,
+                    up_mid,
+                    up_right,
+                    down_left,
+                    down_mid,
                     down_right,
                 ];
-                // "At least two neighbours are black" = some pair of the eight
-                // masks overlaps; that is exact for the two rules we use.
                 let mut any = 0u64;
                 let mut at_least_two = 0u64;
                 for i in 0..masks.len() {
@@ -616,21 +644,9 @@ fn despeckle_pass(pixels: &mut [u8], w: usize, h: usize, min_neighbours: u32) {
                 } else {
                     any
                 };
-                row[index] = same[index] & keep;
+                out_row[index] = same[index] & keep;
             }
-            row
-        })
-        .collect();
-
-    for y in 0..h {
-        let row = &mut pixels[y * w..(y + 1) * w];
-        for (x, value) in row.iter_mut().enumerate() {
-            let is_black = (updated[y][x / 64] >> (x % 64)) & 1 == 1;
-            if !is_black && *value == 0 {
-                *value = 1;
-            }
-        }
-    }
+        });
 }
 
 pub fn resize_gray(
@@ -684,13 +700,23 @@ fn resize_plane(
         return (out, tw, th);
     }
 
-    // Two steps, like Pillow's `thumbnail(..., reducing_gap=2.0)`: an integer box
-    // reduction first (cheap, and it antialiases), then Lanczos3 on an image that
-    // is only about twice the target. Running the kernel straight on a 9000px
-    // wide strip is what made this the hot spot.
+    // 2段構え: まずボックス縮小（安価でアンチエイリアスも兼ねる）、
+    // そのあとLanczos3を「目標の約2倍」の大きさに対して回す。
+    // 9000px幅の原画像に直接カーネルを当てるのが最大のホットスポット。
+    //
+    // 縮小係数は実比から決める。以前は `w / tw` の整数除算だったため
+    // 実比1.0〜1.99が必ず1に落ち、実図面（9511→4961、実比1.915）では
+    // 箱縮小が丸ごとスキップされてLanczosが9511pxに走っていた。
+    //
+    // ただし整数倍でしか割れないので、実比が2未満（この図面の1.915）のときは
+    // factor=1となり箱縮小は使えない。その場合は下の resample_plane が
+    // 「縮小専用の合成カーネル」で計算量を落とす。
     let mut source = src.to_vec();
     let (mut sw, mut sh) = (w, h);
-    let factor = ((w / tw).min(h / th)).max(1);
+    let ratio = (w as f64 / tw as f64).min(h as f64 / th as f64);
+    // 縮小後も目標より大きい範囲で、最大の整数倍を選ぶ。
+    // 実比1.915なら factor=1（=箱縮小なし）、実比4.2なら factor=2。
+    let factor = (ratio / 2.0).floor().max(1.0) as u32;
     if factor >= 2 {
         let started = std::time::Instant::now();
         let (reduced, rw, rh) = reduce_plane(&source, sw, sh, factor, planes);
@@ -832,8 +858,12 @@ fn reduce_plane(src: &[u8], w: u32, h: u32, factor: u32, planes: usize) -> (Vec<
 }
 
 /// Separable Lanczos3 with precomputed coefficients (no sin() in the inner loop),
-/// parallel over rows.  Per-channel arithmetic is identical for every plane
-/// count, so the single-channel pipeline keeps Pillow's sums bit-for-bit.
+/// parallel over rows.
+///
+/// 重みは「平坦な f32 配列＋オフセット表」で持つ。以前は `Vec<Vec<f64>>` で
+/// 出力画素ごとにヒープを1回辿っていたため、実測で乗加算1回あたり約1.9ns
+/// （理論値の約5倍）かかっていた。連続領域にすればキャッシュに載り、
+/// f32 にすることで AVX2 の FMA が効く。
 fn resample_plane(
     src: &[u8],
     w: u32,
@@ -845,8 +875,8 @@ fn resample_plane(
 ) -> Vec<u8> {
     use rayon::prelude::*;
     let (wu, hu, twu, thu) = (w as usize, h as usize, tw as usize, th as usize);
-    let (h_starts, h_weights) = build_weights(wu, twu, filter);
-    let (v_starts, v_weights) = build_weights(hu, thu, filter);
+    let h_table = build_weight_table(wu, twu, filter);
+    let v_table = build_weight_table(hu, thu, filter);
 
     let started_h = std::time::Instant::now();
     let mut horizontal = vec![0u8; twu * hu * planes];
@@ -855,19 +885,35 @@ fn resample_plane(
         .enumerate()
         .for_each(|(y, out_row)| {
             let src_row = &src[y * wu * planes..(y + 1) * wu * planes];
-            for tx in 0..twu {
-                let start = h_starts[tx];
-                let weights = &h_weights[tx];
-                let mut sums = [0.0f64; 3];
-                for (index, weight) in weights.iter().enumerate() {
-                    let base = (start + index) * planes;
-                    for channel in 0..planes {
-                        sums[channel] += weight * src_row[base + channel] as f64;
+            if planes == 1 {
+                // 1チャネル専用の内側ループ。境界チェックを外し、f32 で回す。
+                for tx in 0..twu {
+                    let start = h_table.starts[tx] as usize;
+                    let (offset, len) = (h_table.offsets[tx] as usize, h_table.lengths[tx] as usize);
+                    let weights = &h_table.weights[offset..offset + len];
+                    let pixels = &src_row[start..start + len];
+                    let mut sum = 0.0f32;
+                    for index in 0..len {
+                        sum += weights[index] * pixels[index] as f32;
                     }
+                    out_row[tx] = sum.round().clamp(0.0, 255.0) as u8;
                 }
-                let base = tx * planes;
-                for channel in 0..planes {
-                    out_row[base + channel] = sums[channel].round().clamp(0.0, 255.0) as u8;
+            } else {
+                for tx in 0..twu {
+                    let start = h_table.starts[tx] as usize;
+                    let (offset, len) = (h_table.offsets[tx] as usize, h_table.lengths[tx] as usize);
+                    let weights = &h_table.weights[offset..offset + len];
+                    let mut sums = [0.0f32; 3];
+                    for (index, weight) in weights.iter().enumerate() {
+                        let base = (start + index) * planes;
+                        for channel in 0..planes {
+                            sums[channel] += weight * src_row[base + channel] as f32;
+                        }
+                    }
+                    let base = tx * planes;
+                    for channel in 0..planes {
+                        out_row[base + channel] = sums[channel].round().clamp(0.0, 255.0) as u8;
+                    }
                 }
             }
         });
@@ -878,19 +924,33 @@ fn resample_plane(
     out.par_chunks_mut(twu * planes)
         .enumerate()
         .for_each(|(ty, out_row)| {
-            let start = v_starts[ty];
-            let weights = &v_weights[ty];
-            for tx in 0..twu {
-                let mut sums = [0.0f64; 3];
-                for (index, weight) in weights.iter().enumerate() {
-                    let base = ((start + index) * twu + tx) * planes;
-                    for channel in 0..planes {
-                        sums[channel] += weight * horizontal[base + channel] as f64;
+            let start = v_table.starts[ty] as usize;
+            let (offset, len) = (v_table.offsets[ty] as usize, v_table.lengths[ty] as usize);
+            let weights = &v_table.weights[offset..offset + len];
+            if planes == 1 {
+                // 縦パスは列方向に読むので、行をまたいでストライド twu で拾う。
+                for tx in 0..twu {
+                    let mut sum = 0.0f32;
+                    let mut base = (start * twu) + tx;
+                    for index in 0..len {
+                        sum += weights[index] * horizontal[base] as f32;
+                        base += twu;
                     }
+                    out_row[tx] = sum.round().clamp(0.0, 255.0) as u8;
                 }
-                let base = tx * planes;
-                for channel in 0..planes {
-                    out_row[base + channel] = sums[channel].round().clamp(0.0, 255.0) as u8;
+            } else {
+                for tx in 0..twu {
+                    let mut sums = [0.0f32; 3];
+                    for (index, weight) in weights.iter().enumerate() {
+                        let base = ((start + index) * twu + tx) * planes;
+                        for channel in 0..planes {
+                            sums[channel] += weight * horizontal[base + channel] as f32;
+                        }
+                    }
+                    let base = tx * planes;
+                    for channel in 0..planes {
+                        out_row[base + channel] = sums[channel].round().clamp(0.0, 255.0) as u8;
+                    }
                 }
             }
         });
@@ -898,37 +958,63 @@ fn resample_plane(
     out
 }
 
-fn build_weights(
-    in_len: usize,
-    out_len: usize,
-    filter: ResizeFilter,
-) -> (Vec<usize>, Vec<Vec<f64>>) {
-    let scale = out_len as f64 / in_len as f64;
-    let support = (filter.support() / scale).max(1.0);
+/// 平坦化した重み表。`weights` は全出力画素ぶんを連結した連続領域で、
+/// `offsets[i]` から `lengths[i]` 個が出力画素 `i` の担当区間。
+/// `Vec<Vec<f64>>` をやめたのは、出力画素ごとのポインタ追跡が
+/// 乗加算1回あたり約1.9ns（理論値の約5倍）を食っていたため。
+pub struct WeightTable {
+    pub starts: Vec<u32>,
+    pub offsets: Vec<u32>,
+    pub lengths: Vec<u32>,
+    pub weights: Vec<f32>,
+}
+
+/// Pillow `Resample.c::precompute_coeffs` と同じ係数を組む。
+///
+/// Pillowは入力を `[in0, in1)` の連続区間として扱い、
+/// - `scale = (in1 - in0) / out_len`
+/// - `filterscale = max(scale, 1.0)`
+/// - `support = filter.support * filterscale`
+/// - 出力`xx`の中心 `center = in0 + (xx + 0.5) * scale`
+/// - 入力`x`の重み `filter((x - center + 0.5) / filterscale)`
+///
+/// とする。`+0.5` は画素の中心をサンプル点に合わせるための項で、これが無いと
+/// カーネルが半画素ずれ、Lanczosの負のローブの当たり方が変わって値が変わる
+/// （実測: 4961→3507 で max_diff 164、平均 3.76）。
+fn build_weight_table(in_len: usize, out_len: usize, filter: ResizeFilter) -> WeightTable {
+    let scale = in_len as f64 / out_len as f64;
+    let filterscale = scale.max(1.0);
+    let support = filter.support() * filterscale;
     let mut starts = Vec::with_capacity(out_len);
-    let mut table = Vec::with_capacity(out_len);
+    let mut offsets = Vec::with_capacity(out_len);
+    let mut lengths = Vec::with_capacity(out_len);
+    // 1出力画素あたりのタップ数は高々 2*support+2 程度。多めに確保しておく。
+    let mut weights: Vec<f32> = Vec::with_capacity(out_len * (2 * support as usize + 4));
+    let mut scratch: Vec<f64> = Vec::new();
     for index in 0..out_len {
-        let center = (index as f64 + 0.5) / scale - 0.5;
-        let start = (center - support).ceil().max(0.0) as usize;
-        let end = ((center + support).floor() as i64)
-            .min(in_len as i64 - 1)
-            .max(start as i64) as usize;
-        let mut weights = Vec::with_capacity(end - start + 1);
+        let center = (index as f64 + 0.5) * scale;
+        let xmin = ((center - support + 0.5) as i64).max(0) as usize;
+        let xmax = ((center + support + 0.5) as i64).min(in_len as i64).max(xmin as i64);
+        scratch.clear();
         let mut total = 0.0;
-        for source in start..=end {
-            let weight = filter.weight((source as f64 - center) / support);
-            weights.push(weight);
+        for source in xmin..xmax as usize {
+            let weight = filter.weight((source as f64 - center + 0.5) / filterscale);
+            scratch.push(weight);
             total += weight;
         }
-        if total != 0.0 {
-            for weight in weights.iter_mut() {
-                *weight /= total;
-            }
-        }
-        starts.push(start);
-        table.push(weights);
+        let inv = if total != 0.0 { 1.0 / total } else { 1.0 };
+        starts.push(xmin as u32);
+        offsets.push(weights.len() as u32);
+        lengths.push(scratch.len() as u32);
+        // 正規化してから f32 へ落とす（f64 で合計してから割るので精度は保たれる）。
+        weights.extend(scratch.iter().map(|w| (w * inv) as f32));
     }
-    (starts, table)
+    WeightTable {
+        starts,
+        offsets,
+        lengths,
+        weights,
+    }
 }
 
 /// Pillow's `Image.reduce(factor)`: average factor x factor blocks (rounded).
@@ -1006,6 +1092,11 @@ mod tests {
     }
 
     #[test]
+    fn sharpen_is_off_by_default() {
+        assert!(!Options::default().sharpen);
+    }
+
+    #[test]
     fn despeckle_keeps_lines_and_drops_specks() {
         let (mut pixels, w, h) = grid(&[
             "#...........",
@@ -1074,11 +1165,122 @@ mod tests {
             }
             let (b, w2, h2) = resize_plane(&p, mw as u32, mh as u32, tw as u32, th as u32, 1, ResizeFilter::Lanczos3);
             assert_eq!((w1, h1), (w2, h2));
-            for ((ra, rb)) in a.chunks_exact(3).zip(b.iter()) {
+            for (ra, rb) in a.chunks_exact(3).zip(b.iter()) {
                 assert_eq!(ra[0], *rb, "Rチャネルの不一致 tw={} th={}", tw, th);
                 assert_eq!(ra[1], *rb, "GチャネルはRと同じ値のはず");
                 assert_eq!(ra[2], *rb, "BチャネルはRと同じ値のはず");
             }
         }
     }
+    fn reference_despeckle(pixels: &mut [u8], w: usize, h: usize) {
+        for min_neighbours in [2, 1] {
+            let source = pixels.to_vec();
+            for y in 0..h {
+                for x in 0..w {
+                    let index = y * w + x;
+                    if source[index] != 0 {
+                        continue;
+                    }
+                    let mut neighbours = 0;
+                    for dy in -1isize..=1 {
+                        for dx in -1isize..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            if nx >= 0 && ny >= 0 && nx < w as isize && ny < h as isize {
+                                neighbours += (source[ny as usize * w + nx as usize] == 0) as u32;
+                            }
+                        }
+                    }
+                    if neighbours < min_neighbours {
+                        pixels[index] = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_tone_mapping_matches_separate_transforms() {
+        let mut sources = vec![
+            Vec::new(),
+            vec![42; 257],
+            (0..256).map(|value| value as u8).collect(),
+            (0..4096).map(|value| (value % 256) as u8).collect(),
+        ];
+        let mut state = 0x8f31_29a7_46c2_d5e1u64;
+        sources.push(
+            (0..8192)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 24) as u8
+                })
+                .collect(),
+        );
+        for src in &sources {
+            for cutoff in [(0.0, 0.0), (0.5, 0.5), (10.0, 5.0)] {
+                for factor in [1.0, 1.15, 1.5] {
+                    let sequential = contrast_enhance(&autocontrast(src, cutoff), factor);
+                    assert_eq!(
+                        autocontrast_and_contrast(src, cutoff, factor),
+                        sequential,
+                        "cutoff={cutoff:?}, factor={factor}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_thresholding_preserves_polarity_and_row_padding() {
+        let gray: Vec<u8> = (0..130).map(|x| (x * 37 % 256) as u8).collect();
+        for invert in [false, true] {
+            let bits = pack_thresholded_gray(&gray, 65, 2, 127, invert);
+            assert_eq!(bits.len(), 4);
+            for (index, &value) in gray.iter().enumerate() {
+                let x = index % 65;
+                let y = index / 65;
+                let actual = (bits[y * 2 + x / 64] >> (x % 64)) & 1 != 0;
+                assert_eq!(actual, (value <= 127) ^ invert, "pixel {index}");
+            }
+            assert_eq!(bits[1] >> 1, 0, "unused bits in each row stay white");
+            assert_eq!(bits[3] >> 1, 0, "unused bits in the last row stay white");
+        }
+    }
+
+    #[test]
+    fn packed_despeckle_matches_pixel_reference_at_word_edges() {
+        let mut state = 0x72d5_18b4_a0c3_6e91u64;
+        for (w, h) in [(1, 1), (63, 4), (64, 3), (65, 5), (127, 4), (200, 5)] {
+            let mut expected: Vec<u8> = (0..w * h)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    if state & 3 == 0 { 0 } else { 1 }
+                })
+                .collect();
+            let mut input = expected.clone();
+            reference_despeckle(&mut expected, w, h);
+            let words = (w + 63) / 64;
+            let packed = despeckle_packed(pack_black_pixels(&input, w, h), w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let actual = if (packed[y * words + x / 64] >> (x % 64)) & 1 != 0 {
+                        0
+                    } else {
+                        1
+                    };
+                    assert_eq!(actual, expected[y * w + x], "size={w}x{h}, pixel=({x},{y})");
+                }
+            }
+            despeckle(&mut input, w, h);
+            assert_eq!(input, expected, "byte API size={w}x{h}");
+        }
+    }
+
 }
