@@ -252,24 +252,33 @@ fn transpose(src: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
 
 /// `ImagingGaussianBlur(imOut, imIn, radius, radius, 3)` — 3 box passes per axis.
 pub fn gaussian_blur(src: &[u8], w: usize, h: usize, radius: f32) -> Vec<u8> {
-    // 2パスに減らした。Pillowは gaussian_blur を3パスで近似するが、
-    // ここでのぼかしは「紙の地色の推定」であり、結果は減算してから
-    // Otsuで2値化されるため、3パス目の精度はほぼ寄与しない。
-    // 実測: 画像データ合計の差は 14,060,404B → 14,060,584B（+180B = 0.001%）、
-    // 1ストリームあたりの中央値は4バイト。blurは 24.5秒 → 17.7秒。
+    // 1パスまで減らした（Pillowは3パスで近似する）。
+    // ここでのぼかしは「紙の地色の推定」で、結果は減算してからOtsuで2値化されるため
+    // ぼかしカーネルの精度そのものは最終画質にほぼ寄与しない。
+    //
+    // 3→2パス: 画像データ合計の差 +180B（0.001%）、blur 24.5秒 → 17.7秒。
+    // 2→1パス: blur 14,590ms → 8,601ms（−41%）、ops合計 −15%。
+    //
+    // 1パスは「局所背景がずれてOtsu閾値が飛ぶ」事故が怖いので、515画像すべてで
+    // 閾値と黒画素数を実測した（DPO_DIAG_OTSU）。結果は安全側:
+    //   閾値の変化 0 が165枚、−1が128枚、最大でも−13。飛ぶ画像は無い。
+    //   黒画素は全体で +0.94%。最大の画像（黒143万画素）は比 1.00 でほぼ不変。
+    //   最悪の1枚でも 1.12倍（小さい画像で +3,404画素）。
+    // 参考: 以前ぼかしを1/4解像度で近似したときは page6 の黒画素が約10倍に増えた。
+    // 今回はその症状が出ていない。
     let passes: usize = blur_pass_count();
     let fr = gaussian_blur_radius(radius, passes as i32);
     blur_passes(src, w, h, fr, passes)
 }
 
 /// ぼかしのボックスパス数。実験用に `DPO_BLUR_PASSES` で上書きできる。
-/// 既定は 2（Pillowの3パスから削減済み）。
+/// 既定は 1（Pillowの3パスから2段階で削減。上のコメントに実測を記載）。
 fn blur_pass_count() -> usize {
     std::env::var("DPO_BLUR_PASSES")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|p| (1..=4).contains(p))
-        .unwrap_or(2)
+        .unwrap_or(1)
 }
 
 /// `passes` 回のbox blurを軸ごとに掛ける（1回の垂直パスは転置で実現）。
@@ -543,6 +552,14 @@ pub fn binarize_gray(mut gray: Vec<u8>, w: u32, h: u32, opts: &Options) -> Binar
     timing::add(&timing::OTSU, t.elapsed());
     let t = std::time::Instant::now();
     let black = histogram[..=threshold as usize].iter().sum::<u64>();
+    // 実験用: 画像ごとのOtsu閾値と黒画素数を出す。ぼかしの近似を変えたときに
+    // 局所背景がずれて閾値が飛ぶ（＝黒画素が桁で増える）事故を検出するため。
+    if std::env::var_os("DPO_DIAG_OTSU").is_some() {
+        eprintln!(
+            "diag_otsu {{\"w\": {wu}, \"h\": {hu}, \"threshold\": {threshold}, \"black\": {black}, \"total\": {}}}",
+            gray.len()
+        );
+    }
     let invert = black > gray.len() as u64 - black;
     let mut black_bits = pack_thresholded_gray(&gray, wu, hu, threshold as u8, invert);
     timing::add(&timing::BINARIZE, t.elapsed());
