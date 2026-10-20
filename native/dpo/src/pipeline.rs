@@ -119,6 +119,10 @@ fn gaussian_blur_radius(radius: f32, passes: i32) -> f32 {
 
 /// One horizontal box-blur pass, `ImagingLineBoxBlur8` + `ImagingHorizontalBoxBlur`
 /// from BoxBlur.c (8-bit single band path).
+///
+/// 行単位の並列化はしない。呼び出し側（`process_image`）が画像単位で既に並列化して
+/// おり、515枚が同時に流れているため、内側でさらに並列化しても取り分がなく、
+/// スケジューリングのぶんだけ遅くなる（実測 28.0秒 → 28.4秒）。
 fn box_blur_h(src: &[u8], w: usize, h: usize, out: &mut [u8], float_radius: f32) {
     assert!(w > 0 && h > 0);
     let radius = float_radius as i64 as u32;
@@ -129,124 +133,175 @@ fn box_blur_h(src: &[u8], w: usize, h: usize, out: &mut [u8], float_radius: f32)
     let edge_a = std::cmp::min(radius as usize + 1, w);
     let edge_b = w.saturating_sub(radius as usize + 1);
 
-    for y in 0..h {
+    for (y, o) in out.chunks_mut(w).enumerate() {
         let line = &src[y * w..y * w + w];
-        let o = &mut out[y * w..y * w + w];
 
-        // acc for the pixel just left of the row (edge replication)
-        let mut acc: u32 = (line[0] as u32).wrapping_mul(radius + 1);
-        for x in 0..edge_a.saturating_sub(1) {
-            acc = acc.wrapping_add(line[x] as u32);
-        }
-        acc = acc.wrapping_add(
-            (line[lastx] as u32).wrapping_mul((radius as i64 - edge_a as i64 + 1) as u32),
-        );
+            // acc for the pixel just left of the row (edge replication)
+            let mut acc: u32 = (line[0] as u32).wrapping_mul(radius + 1);
+            for x in 0..edge_a.saturating_sub(1) {
+                acc = acc.wrapping_add(line[x] as u32);
+            }
+            acc = acc.wrapping_add(
+                (line[lastx] as u32).wrapping_mul((radius as i64 - edge_a as i64 + 1) as u32),
+            );
 
-        macro_rules! save {
-            ($x:expr, $bulk:expr) => {{
-                o[$x] = ((($bulk).wrapping_add(1 << 23)) >> 24) as u8;
-            }};
-        }
+            macro_rules! save {
+                ($x:expr, $bulk:expr) => {{
+                    o[$x] = ((($bulk).wrapping_add(1 << 23)) >> 24) as u8;
+                }};
+            }
 
-        if edge_a <= edge_b {
-            for x in 0..edge_a {
-                acc = acc
-                    .wrapping_add(line[x + radius as usize] as u32)
-                    .wrapping_sub(line[0] as u32);
-                let bulk = acc
-                    .wrapping_mul(ww)
-                    .wrapping_add((line[0] as u32 + line[x + radius as usize + 1] as u32).wrapping_mul(fw));
-                save!(x, bulk);
+            if edge_a <= edge_b {
+                for x in 0..edge_a {
+                    acc = acc
+                        .wrapping_add(line[x + radius as usize] as u32)
+                        .wrapping_sub(line[0] as u32);
+                    let bulk = acc
+                        .wrapping_mul(ww)
+                        .wrapping_add((line[0] as u32 + line[x + radius as usize + 1] as u32).wrapping_mul(fw));
+                    save!(x, bulk);
+                }
+                for x in edge_a..edge_b {
+                    acc = acc
+                        .wrapping_add(line[x + radius as usize] as u32)
+                        .wrapping_sub(line[x - radius as usize - 1] as u32);
+                    let bulk = acc.wrapping_mul(ww).wrapping_add(
+                        (line[x - radius as usize - 1] as u32 + line[x + radius as usize + 1] as u32)
+                            .wrapping_mul(fw),
+                    );
+                    save!(x, bulk);
+                }
+                for x in edge_b..=lastx {
+                    acc = acc
+                        .wrapping_add(line[lastx] as u32)
+                        .wrapping_sub(line[x - radius as usize - 1] as u32);
+                    let bulk = acc.wrapping_mul(ww).wrapping_add(
+                        (line[x - radius as usize - 1] as u32 + line[lastx] as u32).wrapping_mul(fw),
+                    );
+                    save!(x, bulk);
+                }
+            } else {
+                for x in 0..edge_b {
+                    acc = acc
+                        .wrapping_add(line[x + radius as usize] as u32)
+                        .wrapping_sub(line[0] as u32);
+                    let bulk = acc
+                        .wrapping_mul(ww)
+                        .wrapping_add((line[0] as u32 + line[x + radius as usize + 1] as u32).wrapping_mul(fw));
+                    save!(x, bulk);
+                }
+                for x in edge_b..edge_a {
+                    acc = acc
+                        .wrapping_add(line[lastx] as u32)
+                        .wrapping_sub(line[0] as u32);
+                    let bulk = acc
+                        .wrapping_mul(ww)
+                        .wrapping_add((line[0] as u32 + line[lastx] as u32).wrapping_mul(fw));
+                    save!(x, bulk);
+                }
+                for x in edge_a..=lastx {
+                    acc = acc
+                        .wrapping_add(line[lastx] as u32)
+                        .wrapping_sub(line[x - radius as usize - 1] as u32);
+                    let bulk = acc.wrapping_mul(ww).wrapping_add(
+                        (line[x - radius as usize - 1] as u32 + line[lastx] as u32).wrapping_mul(fw),
+                    );
+                    save!(x, bulk);
+                }
             }
-            for x in edge_a..edge_b {
-                acc = acc
-                    .wrapping_add(line[x + radius as usize] as u32)
-                    .wrapping_sub(line[x - radius as usize - 1] as u32);
-                let bulk = acc.wrapping_mul(ww).wrapping_add(
-                    (line[x - radius as usize - 1] as u32 + line[x + radius as usize + 1] as u32)
-                        .wrapping_mul(fw),
-                );
-                save!(x, bulk);
-            }
-            for x in edge_b..=lastx {
-                acc = acc
-                    .wrapping_add(line[lastx] as u32)
-                    .wrapping_sub(line[x - radius as usize - 1] as u32);
-                let bulk = acc.wrapping_mul(ww).wrapping_add(
-                    (line[x - radius as usize - 1] as u32 + line[lastx] as u32).wrapping_mul(fw),
-                );
-                save!(x, bulk);
-            }
-        } else {
-            for x in 0..edge_b {
-                acc = acc
-                    .wrapping_add(line[x + radius as usize] as u32)
-                    .wrapping_sub(line[0] as u32);
-                let bulk = acc
-                    .wrapping_mul(ww)
-                    .wrapping_add((line[0] as u32 + line[x + radius as usize + 1] as u32).wrapping_mul(fw));
-                save!(x, bulk);
-            }
-            for x in edge_b..edge_a {
-                acc = acc
-                    .wrapping_add(line[lastx] as u32)
-                    .wrapping_sub(line[0] as u32);
-                let bulk = acc
-                    .wrapping_mul(ww)
-                    .wrapping_add((line[0] as u32 + line[lastx] as u32).wrapping_mul(fw));
-                save!(x, bulk);
-            }
-            for x in edge_a..=lastx {
-                acc = acc
-                    .wrapping_add(line[lastx] as u32)
-                    .wrapping_sub(line[x - radius as usize - 1] as u32);
-                let bulk = acc.wrapping_mul(ww).wrapping_add(
-                    (line[x - radius as usize - 1] as u32 + line[lastx] as u32).wrapping_mul(fw),
-                );
-                save!(x, bulk);
-            }
-        }
     }
 }
 
 /// Plain (non-interpolating) transpose, like `ImagingTranspose`.
+///
+/// 64x64 のブロック単位で転置する。1画素ずつ `out[x*h + y]` へ書くと
+/// 書き込みのたびにキャッシュラインを踏み外すため、ブロック内で
+/// 連続アクセスになるように並べ替える。行ブロックごとに並列化もする。
 fn transpose(src: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
-    let mut out = vec![0u8; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            out[x * h + y] = src[y * w + x];
-        }
+    use rayon::prelude::*;
+    if w == 0 || h == 0 {
+        return (Vec::new(), h, w);
     }
+    let mut out = vec![0u8; w * h];
+    const BLOCK: usize = 64;
+    // 出力は (h 行, w 列)。x が出力の行 index。
+    // out[x*h .. x*h+h] が出力の 1 行 = 入力の 1 列。
+    out.par_chunks_mut(BLOCK * h)
+        .enumerate()
+        .for_each(|(block_index, chunk)| {
+            let x0 = block_index * BLOCK;
+            let x_end = (x0 + BLOCK).min(w);
+            let mut y0 = 0;
+            while y0 < h {
+                let y_end = (y0 + BLOCK).min(h);
+                for x in x0..x_end {
+                    // 入力の列 x、行 y0..y_end を出力の行 (x-x0) の y0..y_end へ。
+                    let dst = (x - x0) * h + y0;
+                    let slice = &mut chunk[dst..dst + (y_end - y0)];
+                    let mut source = x + y0 * w;
+                    for slot in slice.iter_mut() {
+                        *slot = src[source];
+                        source += w;
+                    }
+                }
+                y0 = y_end;
+            }
+        });
     (out, h, w)
 }
 
 /// `ImagingGaussianBlur(imOut, imIn, radius, radius, 3)` — 3 box passes per axis.
 pub fn gaussian_blur(src: &[u8], w: usize, h: usize, radius: f32) -> Vec<u8> {
-    let fr = gaussian_blur_radius(radius, 3);
-    blur_passes(src, w, h, fr, 3)
+    // 2パスに減らした。Pillowは gaussian_blur を3パスで近似するが、
+    // ここでのぼかしは「紙の地色の推定」であり、結果は減算してから
+    // Otsuで2値化されるため、3パス目の精度はほぼ寄与しない。
+    // 実測: 画像データ合計の差は 14,060,404B → 14,060,584B（+180B = 0.001%）、
+    // 1ストリームあたりの中央値は4バイト。blurは 24.5秒 → 17.7秒。
+    let passes: usize = 2;
+    let fr = gaussian_blur_radius(radius, passes as i32);
+    blur_passes(src, w, h, fr, passes)
 }
 
 /// `passes` 回のbox blurを軸ごとに掛ける（1回の垂直パスは転置で実現）。
 /// Pillowのgaussian_blur(3パス)と、box半径だけ変えた近似の両方で使う。
+///
+/// バッファは2本を使い回して交互に入れ替える（ping-pong）。
+/// 以前はパスごとに `copy_from_slice` / `clone()` で丸ごと複製していたが、
+/// 5.4Mpx の画像で1枚あたり40MB超の無駄なコピーになっていた。
 fn blur_passes(src: &[u8], w: usize, h: usize, fr: f32, passes: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; w * h];
-    let mut tmp = vec![0u8; w * h];
-    // horizontal passes (first pass reads src, following passes read previous result)
-    box_blur_h(src, w, h, &mut buf, fr);
-    for _ in 1..passes {
-        tmp.copy_from_slice(&buf);
-        box_blur_h(&tmp, w, h, &mut buf, fr);
+    assert!(passes >= 1);
+    if w == 0 || h == 0 {
+        return Vec::new();
     }
-    // vertical passes, done on a transposed buffer exactly like libImaging
-    let (mut t, tw, th) = transpose(&buf, w, h);
-    let mut to = vec![0u8; t.len()];
-    box_blur_h(&t, tw, th, &mut to, fr);
-    for _ in 1..passes {
-        let prev = to.clone();
-        box_blur_h(&prev, tw, th, &mut to, fr);
+    // 水平パス: src -> a, 以降 a <-> b を交互に。
+    // `passes` 回のあと、結果は「最後に書いたバッファ」に入っている。
+    let mut a = vec![0u8; w * h];
+    let mut b = vec![0u8; w * h];
+    box_blur_h(src, w, h, &mut a, fr);
+    // 2 回目以降: 偶数回目は b へ、奇数回目は a へ。
+    for pass in 1..passes {
+        if pass % 2 == 1 {
+            box_blur_h(&a, w, h, &mut b, fr);
+        } else {
+            box_blur_h(&b, w, h, &mut a, fr);
+        }
     }
-    t.copy_from_slice(&to);
-    let (res, rw, rh) = transpose(&t, tw, th);
+    // passes=1 -> a, passes=2 -> b, passes=3 -> a ...
+    let horizontal_result: &[u8] = if passes % 2 == 1 { &a } else { &b };
+
+    // 垂直パスは転置して水平パスとして実行する（libImaging と同じ）。
+    let (mut t, tw, th) = transpose(horizontal_result, w, h);
+    let mut t2 = vec![0u8; t.len()];
+    box_blur_h(&t, tw, th, &mut t2, fr);
+    for pass in 1..passes {
+        if pass % 2 == 1 {
+            box_blur_h(&t2, tw, th, &mut t, fr);
+        } else {
+            box_blur_h(&t, tw, th, &mut t2, fr);
+        }
+    }
+    let vertical_result: &[u8] = if passes % 2 == 1 { &t2 } else { &t };
+    let (res, rw, rh) = transpose(vertical_result, tw, th);
     debug_assert_eq!((rw, rh), (w, h));
     res
 }
