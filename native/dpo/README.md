@@ -169,9 +169,21 @@ dpo rasterize [--output-dir DIR] [--dpi 200|300|400] [--workers 1|2|4]
 ### 画質比較（`dpo diff`、開発時の確認用）
 
 ```
-dpo diff [--out DIR] [--stats-dpi N] [--panel-dpi N] [--top N] [--crop N] A.pdf B.pdf
+dpo diff [--out DIR] [--stats-dpi N] [--panel-dpi N] [--top N] [--crop N] [--width N] A.pdf B.pdf
 ```
 
 2つのPDF（例: `--resize bilinear` と `--resize lanczos` の出力）を描画して画素差を数え、
 差分の大きいページの比較パネルPNGを出す。`tools/diff_render.py` の置き換え。
+パネルは上段がA、下段がBで、切り出し中心は差分の重心なので差分が必ず画に入る。
+差分があっても終了コードは 0（異常時のみ 1）。判定は stdout のJSONを読むこと。
+
+### 実験用の環境変数
+
+| 変数 | 既定 | 内容 |
+|---|---|---|
+| `DPO_BLUR_PASSES` | 2 | 背景ぼかしのボックスパス数（1〜4）。画質と速度のトレードオフを測るための実験用。 |
+
+`DPO_BLUR_PASSES=1` にすると blur が約41%速くなる（実測 14,590ms → 8,601ms、`--jobs 1`）が、
+2→1パスは画素の変化が 3→2パスの3.4倍あり、背景の点描が増える方向に効く
+（黒画素 +134,862）。既定は 2 のまま。比較サンプルは `out-rust/比較画像/blur_v2_vs_v1/`。
 

@@ -257,9 +257,19 @@ pub fn gaussian_blur(src: &[u8], w: usize, h: usize, radius: f32) -> Vec<u8> {
     // Otsuで2値化されるため、3パス目の精度はほぼ寄与しない。
     // 実測: 画像データ合計の差は 14,060,404B → 14,060,584B（+180B = 0.001%）、
     // 1ストリームあたりの中央値は4バイト。blurは 24.5秒 → 17.7秒。
-    let passes: usize = 2;
+    let passes: usize = blur_pass_count();
     let fr = gaussian_blur_radius(radius, passes as i32);
     blur_passes(src, w, h, fr, passes)
+}
+
+/// ぼかしのボックスパス数。実験用に `DPO_BLUR_PASSES` で上書きできる。
+/// 既定は 2（Pillowの3パスから削減済み）。
+fn blur_pass_count() -> usize {
+    std::env::var("DPO_BLUR_PASSES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|p| (1..=4).contains(p))
+        .unwrap_or(2)
 }
 
 /// `passes` 回のbox blurを軸ごとに掛ける（1回の垂直パスは転置で実現）。
