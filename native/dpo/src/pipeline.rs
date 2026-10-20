@@ -955,6 +955,27 @@ fn resample_plane(
     planes: usize,
     filter: ResizeFilter,
 ) -> Vec<u8> {
+    resample_plane_staged(src, w, h, tw, th, planes, filter)
+}
+
+/// 横パスで中間を作り、縦パスで読む方式。
+///
+/// **融合案（横パスと縦パスを1ループにまとめ、中間バッファを消す）は試して破棄した**。
+/// 中間は `tw*h` で実図面 約26.6MB/枚あり、書き→読みで 53MB のメモリ往復になるため
+/// 消せば速くなると思われたが、縦のタップ数2〜3のぶん横向きの計算を繰り返すコストが
+/// 上回った。インターリーブA/B 3ラウンド（`--jobs 1`）で
+/// resize 17,626ms（従来）対 18,170ms（融合）と **3.1% 遅い**。
+/// しかも画素も一致しない（融合は横パスの丸めを縦の前に1回しかしないため
+/// 中間の u8 丸めが消え、最終結果が変わる）。よって採用しない。
+fn resample_plane_staged(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    tw: u32,
+    th: u32,
+    planes: usize,
+    filter: ResizeFilter,
+) -> Vec<u8> {
     use rayon::prelude::*;
     let (wu, hu, twu, thu) = (w as usize, h as usize, tw as usize, th as usize);
     let h_table = build_weight_table(wu, twu, filter);
