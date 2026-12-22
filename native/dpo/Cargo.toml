@@ -1,6 +1,6 @@
 [package]
 name = "dpo"
-version = "0.9.3"
+version = "0.9.4"
 description = "DrawingPdfOptimizer native engine (Rust)"
 license = "MIT"
 edition = "2024"

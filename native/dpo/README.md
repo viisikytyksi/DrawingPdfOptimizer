@@ -5,7 +5,11 @@ Python 実装（`app/cli.py` / `app/engine.py` / `app/rasterize.py`）の置き�
 
 ## 状態（2026-10-20 時点）
 
-- **バージョン 0.9.2**。0.9.1 との差: 縮小の重み表を平坦な `f32` 配列へ変更（高速化）、
+- **バージョン 0.9.4**。0.9.3 との差: メタデータ削除を文書直下だけでなく
+  全オブジェクト（入れ子の辞書・ストリーム辞書を含む）の `/Metadata` に拡張。
+  Illustrator/Distiller が図版・EPSごとに付けるXMPも削除し、未参照になった
+  メタデータストリームは既存の掃除で除去する。テスト `strip_metadata_removes_metadata_from_all_objects` を追加。
+- 0.9.2 の差: 縮小の重み表を平坦な `f32` 配列へ変更（高速化）、
   `rasterize` の処理ログ対応、GUIの進捗表示修正（進捗が0%で固まる不具合）。
 - **Python ランタイムは完全撤去済み**。`app/` は空、`runtime/`（約71MB）と
   `runtime-requirements.txt` も削除した。Ghostscript の同梱も不要。

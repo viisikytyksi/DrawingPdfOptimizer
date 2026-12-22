@@ -424,7 +424,14 @@ fn has_signature(doc: &Document) -> bool {
     false
 }
 
-/// Remove the trailer /Info, trailer /ID and the catalog XMP /Metadata stream.
+/// Remove the trailer /Info, trailer /ID and every XMP /Metadata entry.
+///
+/// Illustrator/Distiller can attach a separate /Metadata stream to each embedded
+/// EPS or artwork object, not only to the document catalog. Each stream can be
+/// tens of kilobytes (padding and thumbnails included), so they add up to
+/// megabytes. They are not needed to draw the pages. Remove every /Metadata
+/// reference (including nested dictionaries) so `sweep_unreferenced` can drop
+/// the streams too; otherwise the file barely shrinks.
 fn strip_metadata(doc: &mut Document) -> bool {
     let mut changed = false;
     if doc.trailer.remove(b"Info").is_some() {
@@ -433,12 +440,38 @@ fn strip_metadata(doc: &mut Document) -> bool {
     if doc.trailer.remove(b"ID").is_some() {
         changed = true;
     }
-    if let Ok(catalog) = doc.catalog_mut() {
-        if catalog.remove(b"Metadata").is_some() {
-            changed = true;
-        }
+    for object in doc.objects.values_mut() {
+        changed |= strip_metadata_keys(object);
     }
     changed
+}
+
+/// Recursively remove `/Metadata` entries from dictionaries and stream dictionaries.
+fn strip_metadata_keys(object: &mut Object) -> bool {
+    match object {
+        Object::Dictionary(dict) => {
+            let mut changed = dict.remove(b"Metadata").is_some();
+            for (_key, value) in dict.iter_mut() {
+                changed |= strip_metadata_keys(value);
+            }
+            changed
+        }
+        Object::Array(items) => {
+            let mut changed = false;
+            for item in items.iter_mut() {
+                changed |= strip_metadata_keys(item);
+            }
+            changed
+        }
+        Object::Stream(stream) => {
+            let mut changed = stream.dict.remove(b"Metadata").is_some();
+            for (_key, value) in stream.dict.iter_mut() {
+                changed |= strip_metadata_keys(value);
+            }
+            changed
+        }
+        _ => false,
+    }
 }
 
 fn canonical(obj: &Object, out: &mut Vec<u8>) {
@@ -1367,5 +1400,88 @@ mod tests {
                 "dimensions {width}x{height}"
             );
         }
+    }
+
+    fn xmp_stream() -> Object {
+        let mut dict = Dictionary::new();
+        dict.set("Type", Object::Name(b"Metadata".to_vec()));
+        dict.set("Subtype", Object::Name(b"XML".to_vec()));
+        Object::Stream(Stream::new(dict, b"<x:xmpmeta/>".to_vec()))
+    }
+
+    #[test]
+    fn strip_metadata_removes_metadata_from_all_objects() {
+        let root_id = (1, 0);
+        let pages_id = (2, 0);
+        let page_id = (3, 0);
+        let contents_id = (4, 0);
+        let catalog_meta_id = (10, 0);
+        let page_meta_id = (11, 0);
+        let nested_meta_id = (12, 0);
+        let info_id = (13, 0);
+
+        let mut doc = Document::with_version("1.3");
+
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        catalog.set("Metadata", Object::Reference(catalog_meta_id));
+        let mut illustrator = Dictionary::new();
+        illustrator.set("Metadata", Object::Reference(nested_meta_id));
+        let mut piece_info = Dictionary::new();
+        piece_info.set("Illustrator", Object::Dictionary(illustrator));
+        catalog.set("PieceInfo", Object::Dictionary(piece_info));
+        doc.objects.insert(root_id, Object::Dictionary(catalog));
+
+        let mut pages = Dictionary::new();
+        pages.set("Type", Object::Name(b"Pages".to_vec()));
+        pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        pages.set("Count", Object::Integer(1));
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set("Contents", Object::Reference(contents_id));
+        page.set("Metadata", Object::Reference(page_meta_id));
+        doc.objects.insert(page_id, Object::Dictionary(page));
+
+        doc.objects.insert(
+            contents_id,
+            Object::Stream(Stream::new(Dictionary::new(), Vec::new())),
+        );
+        doc.objects.insert(catalog_meta_id, xmp_stream());
+        doc.objects.insert(page_meta_id, xmp_stream());
+        doc.objects.insert(nested_meta_id, xmp_stream());
+
+        let mut info = Dictionary::new();
+        info.set(
+            "Title",
+            Object::String(b"test".to_vec(), lopdf::StringFormat::Literal),
+        );
+        doc.objects.insert(info_id, Object::Dictionary(info));
+
+        doc.trailer.set("Root", Object::Reference(root_id));
+        doc.trailer.set("Info", Object::Reference(info_id));
+        doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::String(b"a".to_vec(), lopdf::StringFormat::Literal),
+                Object::String(b"b".to_vec(), lopdf::StringFormat::Literal),
+            ]),
+        );
+
+        assert!(strip_metadata(&mut doc));
+        assert!(!strip_metadata(&mut doc), "二度目は変更なし");
+
+        sweep_unreferenced(&mut doc);
+
+        assert!(doc.get_object(catalog_meta_id).is_err());
+        assert!(doc.get_object(page_meta_id).is_err());
+        assert!(doc.get_object(nested_meta_id).is_err());
+        assert!(doc.get_object(info_id).is_err());
+        assert!(doc.get_object(contents_id).is_ok());
+        assert!(doc.get_object(page_id).is_ok());
+        assert!(doc.get_object(root_id).is_ok());
     }
 }
