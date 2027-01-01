@@ -44,6 +44,7 @@ pub fn is_one_bit_dict(dict: &Dictionary) -> bool {
 }
 
 /// Decode one image XObject's raw stream bytes.
+#[allow(dead_code)]
 pub fn decode(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
     decode_with_doc_opt(None, dict, data)
 }

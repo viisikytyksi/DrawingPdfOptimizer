@@ -1,8 +1,13 @@
 # PDF 軽量化・2値化（DrawingPdfOptimizer）
 
-Version 0.10.2
+Version 0.10.3
 
 CADのベクトル線・文字を保持したまま、モノクロ図面の1bit 2値化からカラーPDFの軽量化、XMPメタデータ削除、混在用紙サイズの統一までを1アプリで完結するWindowsアプリです。
+
+## v0.10.3 の変更: 実行時 AVX-512 ディスパッチ対応
+
+- **単一バイナリでの AVX-512 自動有効化**: ビルド基準は `x86-64-v3`（AVX2）のまま維持し、実行時に `avx512f + avx512bw` を検出したPC（Ryzen AI / Zen 5 搭載の HP ProBook 4 G2a 14 AI など）では、`fast_image_resize` に加えて [pipeline.rs](native/dpo/src/pipeline.rs) の背景減算・トーンマップ・2値化パック（`_mm512_cmple_epu8_mask` による64画素一括比較）を AVX-512 経路で実行します。既存の AVX2 端末でも同じバイナリがそのまま動作します。
+- **`--timing` の SIMD 表示**: [hw.rs](native/dpo/src/hw.rs) の起動ログに `simd=avx512` / `simd=avx2` を追加しました。
 
 ## v0.10.2 の変更: AVX2高速化・メモリ削減・特殊色空間対応・ストリーム圧縮
 

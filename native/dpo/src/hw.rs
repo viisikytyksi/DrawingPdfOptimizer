@@ -109,21 +109,56 @@ pub fn select_worker_count(explicit_jobs: usize, task_count: usize) -> usize {
     select_worker_count_with(explicit_jobs, env_jobs, mem, cpu_threads, task_count)
 }
 
+/// Whether the CPU supports AVX-512F + AVX-512BW (the subset used by the
+/// runtime-dispatched hot loops in `pipeline.rs`). The binary is built for
+/// `x86-64-v3` (AVX2), so this must only be checked at runtime — never
+/// assumed at compile time.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub fn has_avx512() -> bool {
+    std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+pub fn has_avx512() -> bool {
+    false
+}
+
+/// Coarse SIMD level for reporting: `"avx512"` when AVX-512F/BW are
+/// available, `"avx2"` on other x86 targets, `"scalar"` elsewhere.
+pub fn simd_level() -> &'static str {
+    if has_avx512() {
+        "avx512"
+    } else {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            "avx2"
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            "scalar"
+        }
+    }
+}
+
 pub fn describe_hw(selected_threads: usize) -> String {
     let cpu = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
     match query_memory() {
         Some(m) => format!(
-            "hw: cpu={} total_ram={:.1}GiB avail_ram={:.1}GiB threads={}",
+            "hw: cpu={} simd={} total_ram={:.1}GiB avail_ram={:.1}GiB threads={}",
             cpu,
+            simd_level(),
             m.total_phys as f64 / GIB as f64,
             m.avail_phys as f64 / GIB as f64,
             selected_threads
         ),
         None => format!(
-            "hw: cpu={} total_ram=unknown avail_ram=unknown threads={}",
-            cpu, selected_threads
+            "hw: cpu={} simd={} total_ram=unknown avail_ram=unknown threads={}",
+            cpu,
+            simd_level(),
+            selected_threads
         ),
     }
 }
@@ -202,6 +237,15 @@ mod tests {
     fn query_memory_succeeds_on_windows() {
         let info = query_memory().expect("GlobalMemoryStatusEx should succeed");
         assert!(info.total_phys > 0);
+    }
+
+    #[test]
+    fn describe_hw_includes_simd() {
+        let line = describe_hw(4);
+        assert!(line.contains("simd="), "{line}");
+        // The reported level must agree with the detection helpers.
+        assert!(line.contains(&format!("simd={}", simd_level())), "{line}");
+        assert_eq!(simd_level() == "avx512", has_avx512());
     }
 
     #[test]

@@ -327,11 +327,33 @@ fn blur_passes(src: &[u8], w: usize, h: usize, fr: f32, passes: usize) -> Vec<u8
 
 /// `ImageChops.subtract(gray, background, offset=128)` (8-bit, scale=1).
 pub fn subtract_offset(a: &[u8], b: &[u8], offset: i32) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if crate::hw::has_avx512() {
+        let mut out = vec![0u8; a.len().min(b.len())];
+        // SAFETY: caller checked AVX-512F/BW via `has_avx512()`.
+        unsafe { subtract_offset_avx512(a, b, offset, &mut out) };
+        return out;
+    }
     use rayon::prelude::*;
     a.par_iter()
         .zip(b.par_iter())
         .map(|(&x, &y)| clip8(x as i32 - y as i32 + offset))
         .collect()
+}
+
+/// AVX-512 variant of [`subtract_offset`]: the exact same `clip8(x - y + offset)`
+/// loop, compiled with `avx512f,avx512bw` so LLVM vectorizes it with 512-bit
+/// (`zmm`) registers. Bit-exact with the scalar/AVX2 path by construction.
+///
+/// # Safety
+/// Caller must guarantee AVX-512F and AVX-512BW are available
+/// (see [`crate::hw::has_avx512`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn subtract_offset_avx512(a: &[u8], b: &[u8], offset: i32, out: &mut [u8]) {
+    for (dst, (&x, &y)) in out.iter_mut().zip(a.iter().zip(b.iter())) {
+        *dst = clip8(x as i32 - y as i32 + offset);
+    }
 }
 
 /// `ImageOps.autocontrast(image, cutoff=0.5)` (PIL/ImageOps.py, Pillow 12.x).
@@ -432,8 +454,30 @@ fn contrast_lut(histogram: &[u64; 256], n: u64, factor: f32) -> [u8; 256] {
 }
 
 fn apply_lut(src: &[u8], lut: &[u8; 256]) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if crate::hw::has_avx512() {
+        let mut out = vec![0u8; src.len()];
+        // SAFETY: caller checked AVX-512F/BW via `has_avx512()`.
+        unsafe { apply_lut_avx512(src, lut, &mut out) };
+        return out;
+    }
     use rayon::prelude::*;
     src.par_iter().map(|&value| lut[value as usize]).collect()
+}
+
+/// AVX-512 variant of [`apply_lut`] (the tone-mapping pass): the exact same
+/// `lut[value]` loop, compiled with `avx512f,avx512bw` so LLVM vectorizes it
+/// with 512-bit (`zmm`) gathers. Bit-exact with the scalar/AVX2 path.
+///
+/// # Safety
+/// Caller must guarantee AVX-512F and AVX-512BW are available
+/// (see [`crate::hw::has_avx512`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn apply_lut_avx512(src: &[u8], lut: &[u8; 256], out: &mut [u8]) {
+    for (dst, &value) in out.iter_mut().zip(src.iter()) {
+        *dst = lut[value as usize];
+    }
 }
 
 /// `ImageFilter.UnsharpMask(radius, percent, threshold)`:
@@ -591,6 +635,12 @@ fn pack_thresholded_gray(
     debug_assert_eq!(gray.len(), w * h);
     let words = (w + 63) / 64;
     let mut black_bits = vec![0u64; words * h];
+    #[cfg(target_arch = "x86_64")]
+    if crate::hw::has_avx512() {
+        // SAFETY: caller checked AVX-512F/BW via `has_avx512()`.
+        unsafe { pack_thresholded_gray_avx512(gray, w, h, threshold, invert, &mut black_bits) };
+        return black_bits;
+    }
     black_bits
         .par_chunks_mut(words)
         .enumerate()
@@ -603,6 +653,57 @@ fn pack_thresholded_gray(
             }
         });
     black_bits
+}
+
+/// AVX-512 variant of [`pack_thresholded_gray`]: 64 pixels per `zmm` register.
+/// `_mm512_cmple_epu8_mask` compares a whole 64-byte chunk against the
+/// threshold and yields a `u64` bitmask in one instruction, where bit `i`
+/// (LSB = first pixel) is set iff `pixel[i] <= threshold` — exactly the
+/// scalar condition `(value <= threshold) ^ invert`. The scalar tail handles
+/// `w % 64` and the `invert` flip (via `!mask` masked to the valid bits).
+///
+/// # Safety
+/// Caller must guarantee AVX-512F and AVX-512BW are available
+/// (see [`crate::hw::has_avx512`]) and `black_bits.len() == words * h`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn pack_thresholded_gray_avx512(
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    threshold: u8,
+    invert: bool,
+    black_bits: &mut [u64],
+) {
+    use std::arch::x86_64::*;
+    let words = (w + 63) / 64;
+    let full_words = w / 64;
+    let tail = w % 64;
+    let tail_mask: u64 = if tail == 0 { 0 } else { (1u64 << tail) - 1 };
+    let threshold_vec = _mm512_set1_epi8(threshold as i8);
+    for y in 0..h {
+        let row = &gray[y * w..(y + 1) * w];
+        let out_row = &mut black_bits[y * words..(y + 1) * words];
+        for word_index in 0..full_words {
+            let (_chunk, mut mask) = unsafe {
+                let chunk = _mm512_loadu_si512(row[word_index * 64..].as_ptr() as *const __m512i);
+                (chunk, _mm512_cmple_epu8_mask(chunk, threshold_vec))
+            };
+            if invert {
+                mask = !mask;
+            }
+            out_row[word_index] = mask;
+        }
+        if tail > 0 {
+            let mut mask: u64 = 0;
+            for (i, &value) in row[full_words * 64..].iter().enumerate() {
+                if (value <= threshold) ^ invert {
+                    mask |= 1u64 << i;
+                }
+            }
+            out_row[full_words] = mask & tail_mask;
+        }
+    }
 }
 /// Drop black pixels with fewer than two black 8-neighbours, then remove any
 /// pixels orphaned by that pass. The production path stays packed throughout.
@@ -1453,4 +1554,63 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx512_variants_match_scalar_paths() {
+        if !crate::hw::has_avx512() {
+            // AVX-512 code is still compiled/type-checked; runtime takes the
+            // scalar/AVX2 path on this machine.
+            return;
+        }
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        };
+        // subtract_offset: cover clamping at both ends and the offset.
+        for offset in [-128, -1, 0, 128, 255] {
+            let a: Vec<u8> = (0..1000).map(|_| rand()).collect();
+            let b: Vec<u8> = (0..1000).map(|_| rand()).collect();
+            let expected: Vec<u8> = a
+                .iter()
+                .zip(&b)
+                .map(|(&x, &y)| clip8(x as i32 - y as i32 + offset))
+                .collect();
+            let mut out = vec![0u8; a.len()];
+            // SAFETY: guarded by has_avx512() above.
+            unsafe { subtract_offset_avx512(&a, &b, offset, &mut out) };
+            assert_eq!(out, expected, "subtract offset={offset}");
+            assert_eq!(subtract_offset(&a, &b, offset), expected, "dispatch offset={offset}");
+        }
+        // apply_lut (tone mapping).
+        let lut: [u8; 256] = std::array::from_fn(|v| (255 - v) as u8);
+        let src: Vec<u8> = (0..1000).map(|_| rand()).collect();
+        let expected: Vec<u8> = src.iter().map(|&v| lut[v as usize]).collect();
+        let mut out = vec![0u8; src.len()];
+        // SAFETY: guarded by has_avx512() above.
+        unsafe { apply_lut_avx512(&src, &lut, &mut out) };
+        assert_eq!(out, expected, "apply_lut");
+        assert_eq!(apply_lut(&src, &lut), expected, "apply_lut dispatch");
+        // pack_thresholded_gray: widths around the 64-pixel word boundary.
+        for w in [1usize, 63, 64, 65, 127, 128, 129, 200] {
+            for invert in [false, true] {
+                for threshold in [0u8, 127, 255] {
+                    let gray: Vec<u8> = (0..w * 3).map(|_| rand()).collect();
+                    let words = (w + 63) / 64;
+                    let mut bits = vec![0u64; words * 3];
+                    // SAFETY: guarded by has_avx512() above.
+                    unsafe {
+                        pack_thresholded_gray_avx512(&gray, w, 3, threshold, invert, &mut bits)
+                    };
+                    assert_eq!(
+                        bits,
+                        pack_thresholded_gray(&gray, w, 3, threshold, invert),
+                        "pack w={w} invert={invert} threshold={threshold}"
+                    );
+                }
+            }
+        }
+    }
 }
