@@ -12,6 +12,20 @@ use crate::pipeline::Options;
 use crate::{Args, OutcomeKind, PhaseTotals, binarize_pipeline, composite_smask};
 use crate::{color, decode, pagesize};
 
+/// `std::io::Write` sink that only counts bytes, so measuring `lossless_bytes`
+/// allocates 0 bytes instead of materialising the whole saved PDF.
+struct CountingWriter(u64);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct EstimateResult {
     pub input: String,
     pub bytes_before: u64,
@@ -72,10 +86,11 @@ pub fn estimate_file(
         let _ = pagesize::unify_page_sizes(&mut doc, args.page_size)?;
     }
     pdf_ops::sweep_unreferenced(&mut doc);
-    let mut buf: Vec<u8> = Vec::new();
-    doc.save_to(&mut buf)
+    doc.compress();
+    let mut counting = CountingWriter(0);
+    doc.save_to(&mut counting)
         .map_err(|e| format!("PDFを保存できません: {e}"))?;
-    let lossless_bytes = buf.len() as u64;
+    let lossless_bytes = counting.0;
 
     let images = pdf_ops::collect_images(&doc)?;
     let opts = Options {
@@ -110,11 +125,7 @@ pub fn estimate_file(
     let total = selected.len();
     progress(0, total);
     let thread_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(if args.jobs > 0 {
-            args.jobs
-        } else {
-            rayon::current_num_threads()
-        })
+        .num_threads(crate::hw::select_worker_count(args.jobs, selected.len()))
         .build()
         .map_err(|e| e.to_string())?;
     // Per-image estimate: (bin_delta, col_delta, auto_delta, auto_kind) where kind 0=bin,1=color,2=kept
@@ -193,36 +204,24 @@ fn estimate_one(
     let Object::Stream(image_stream) = image_stream else {
         return None;
     };
-    let decoded = decode::decode(&image_stream.dict, &image_stream.content).ok()?;
-    let class = color::classify_image(&decoded);
-    // bin_delta: need binarized g4 length. Composite SMask first (as binarize does).
-    let mut decoded_for_bin = decode::Decoded {
-        rgb: decoded.rgb.clone(),
-        gray: decoded.gray.clone(),
-        width: decoded.width,
-        height: decoded.height,
-    };
-    composite_smask(doc, &image_stream.dict, &mut decoded_for_bin, totals);
-    let bin_delta = match binarize_pipeline(decoded_for_bin, opts, totals) {
-        Ok(OutcomeKind::Binarized { g4, .. }) => g4.len() as i64 - image.raw_len as i64,
-        _ => 0,
-    };
-    // col_delta
+    let mut decoded = decode::decode_with_doc(doc, &image_stream.dict, &image_stream.content).ok()?;
+    // Classify and compute the colour delta from borrowed slices (no clones).
+    let class = color::classify_image(decoded.rgb.as_deref(), decoded.width, decoded.height);
     let mut col_delta: i64 = 0;
     let mut col_ok = false;
     if !image.has_smask {
-        if let Some(rgb) = decoded.rgb.clone() {
+        if let Some(rgb) = decoded.rgb.as_deref() {
             if let Ok((jpeg, _, _)) =
-                color::compress_color_jpeg(&rgb, decoded.width, decoded.height, args.color_dpi, args.jpeg_quality)
+                color::compress_color_jpeg(rgb, decoded.width, decoded.height, args.color_dpi, args.jpeg_quality)
             {
                 if jpeg.len() * 100 < image.raw_len * 95 {
                     col_delta = jpeg.len() as i64 - image.raw_len as i64;
                     col_ok = true;
                 }
             }
-        } else if let Some(gray) = decoded.gray.clone() {
+        } else if let Some(gray) = decoded.gray.as_deref() {
             if let Ok((jpeg, _, _)) =
-                color::compress_gray_jpeg(&gray, decoded.width, decoded.height, args.color_dpi, args.jpeg_quality)
+                color::compress_gray_jpeg(gray, decoded.width, decoded.height, args.color_dpi, args.jpeg_quality)
             {
                 if jpeg.len() * 100 < image.raw_len * 95 {
                     col_delta = jpeg.len() as i64 - image.raw_len as i64;
@@ -231,6 +230,13 @@ fn estimate_one(
             }
         }
     }
+    // bin_delta: need binarized g4 length. Composite SMask first (as binarize does).
+    // Consume `decoded` by move (no clone).
+    composite_smask(doc, &image_stream.dict, &mut decoded, totals);
+    let bin_delta = match binarize_pipeline(decoded, opts, totals) {
+        Ok(OutcomeKind::Binarized { g4, .. }) => g4.len() as i64 - image.raw_len as i64,
+        _ => 0,
+    };
     let (auto_delta, kind) = match class {
         color::ImageClass::Monochrome => (bin_delta, 0u8),
         color::ImageClass::Color => {

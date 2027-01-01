@@ -178,14 +178,17 @@ pub fn rasterize_pdf(
             return Err("タイルサイズは256px以上で指定してください".to_string());
         }
     }
-    let workers = options.workers.clamp(1, 4);
-
     let bytes = fs::read(input_path).map_err(|e| format!("PDFを読めません: {e}"))?;
     let pdf = Pdf::new(bytes).map_err(|e| format!("PDFを解析できません: {e:?}"))?;
     let page_count = pdf.pages().len();
     if page_count == 0 {
         return Err("ページがありません".to_string());
     }
+    let workers = if options.workers == 0 {
+        crate::hw::select_worker_count(0, page_count).min(4)
+    } else {
+        options.workers.clamp(1, 4)
+    };
     let target = output_folder(input_path, output_parent)?;
 
     let result = (|| -> Result<(), String> {

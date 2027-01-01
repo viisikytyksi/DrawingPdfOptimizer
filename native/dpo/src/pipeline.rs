@@ -733,7 +733,7 @@ fn despeckle_pass_packed(
 }
 
 pub fn resize_gray(
-    gray: &[u8],
+    src: &[u8],
     w: u32,
     h: u32,
     max_w: u32,
@@ -741,10 +741,36 @@ pub fn resize_gray(
     filter: ResizeFilter,
 ) -> (Vec<u8>, u32, u32) {
     let started = std::time::Instant::now();
-    // planes = 1: the pipeline only ever reads the R channel of the resized RGB,
-    // so resizing the single channel produces byte-identical input to
-    // `_prepare_image` while doing a third of the arithmetic.
-    let result = resize_plane(gray, w, h, max_w, max_h, 1, filter);
+    if w == 0 || h == 0 || (w <= max_w && h <= max_h) || src.len() < (w as usize).saturating_mul(h as usize) {
+        timing::add(&timing::RESIZE, started.elapsed());
+        return (src.to_vec(), w, h);
+    }
+    let aspect = w as f64 / h as f64;
+    let (dst_w, dst_h) = if (max_w as f64 / max_h as f64) >= aspect {
+        let y = max_h as f64;
+        let x = round_aspect(y * aspect, |n| (aspect - n / y).abs());
+        (x, max_h)
+    } else {
+        let x = max_w as f64;
+        let y = round_aspect(x / aspect, |n| {
+            if n == 0.0 { 0.0 } else { (aspect - x / n).abs() }
+        });
+        (max_w, y)
+    };
+    let alg = match filter {
+        ResizeFilter::Bilinear => fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Bilinear),
+        ResizeFilter::Bicubic => fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::CatmullRom),
+        ResizeFilter::Lanczos3 => fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Lanczos3),
+        ResizeFilter::Nearest => fast_image_resize::ResizeAlg::Nearest,
+    };
+    let src_ref = fast_image_resize::images::ImageRef::new(w, h, src, fast_image_resize::PixelType::U8)
+        .expect("resize_gray: invalid source buffer");
+    let mut dst_img = fast_image_resize::images::Image::new(dst_w, dst_h, fast_image_resize::PixelType::U8);
+    let mut resizer = fast_image_resize::Resizer::new();
+    let result = resizer
+        .resize(&src_ref, &mut dst_img, &fast_image_resize::ResizeOptions::new().resize_alg(alg))
+        .map(|_| (dst_img.buffer().to_vec(), dst_w, dst_h))
+        .unwrap_or_else(|_| (src.to_vec(), w, h));
     timing::add(&timing::RESIZE, started.elapsed());
     result
 }
@@ -752,6 +778,7 @@ pub fn resize_gray(
 /// Lanczos3 downscale, mirroring `Image.thumbnail(max_size, LANCZOS)`.
 /// bilinear/bicubic は(目測比較用の)カーネル差し替え、nearest は点サンプリング。
 /// target sizeの計算はいずれも thumbnail と同じ。
+#[cfg(test)]
 fn resize_plane(
     src: &[u8],
     w: u32,
@@ -829,6 +856,7 @@ pub enum ResizeFilter {
 }
 
 impl ResizeFilter {
+    #[cfg(test)]
     fn support(self) -> f64 {
         match self {
             ResizeFilter::Lanczos3 => 3.0,
@@ -837,6 +865,7 @@ impl ResizeFilter {
             ResizeFilter::Nearest => 0.5,
         }
     }
+    #[cfg(test)]
     fn weight(self, x: f64) -> f64 {
         match self {
             ResizeFilter::Lanczos3 => lanczos(x),
@@ -848,6 +877,7 @@ impl ResizeFilter {
 }
 
 /// Pillow ImageTransformResample.BICUBIC の cubic spline 係数（a = -0.5）
+#[cfg(test)]
 fn bicubic(x: f64) -> f64 {
     let x = x.abs();
     if x >= 2.0 {
@@ -867,6 +897,7 @@ fn bicubic(x: f64) -> f64 {
 }
 
 /// Pillow ImageTransformResample.BILINEAR の三角重み
+#[cfg(test)]
 fn bilinear(x: f64) -> f64 {
     let x = x.abs();
     if x >= 1.0 {
@@ -877,6 +908,7 @@ fn bilinear(x: f64) -> f64 {
 
 /// 比較実験用: 中心準拠のnearest-neighbor点サンプリング。
 /// x=(sx+0.5)*scale-0.5 を四捨五入して丸め、clampして1画素だけ採る。
+#[cfg(test)]
 fn nearest_plane(src: &[u8], w: u32, h: u32, tw: u32, th: u32, planes: usize) -> Vec<u8> {
     use rayon::prelude::*;
     let (wu, hu, twu, thu) = (w as usize, h as usize, tw as usize, th as usize);
@@ -910,6 +942,7 @@ fn nearest_plane(src: &[u8], w: u32, h: u32, tw: u32, th: u32, planes: usize) ->
 }
 
 /// Pillow's `Image.reduce(factor)`: average factor x factor blocks (rounded).
+#[cfg(test)]
 fn reduce_plane(src: &[u8], w: u32, h: u32, factor: u32, planes: usize) -> (Vec<u8>, u32, u32) {
     use rayon::prelude::*;
     let (wu, hu, f) = (w as usize, h as usize, factor as usize);
@@ -947,6 +980,7 @@ fn reduce_plane(src: &[u8], w: u32, h: u32, factor: u32, planes: usize) -> (Vec<
 /// 出力画素ごとにヒープを1回辿っていたため、実測で乗加算1回あたり約1.9ns
 /// （理論値の約5倍）かかっていた。連続領域にすればキャッシュに載り、
 /// f32 にすることで AVX2 の FMA が効く。
+#[cfg(test)]
 fn resample_plane(
     src: &[u8],
     w: u32,
@@ -968,6 +1002,7 @@ fn resample_plane(
 /// resize 17,626ms（従来）対 18,170ms（融合）と **3.1% 遅い**。
 /// しかも画素も一致しない（融合は横パスの丸めを縦の前に1回しかしないため
 /// 中間の u8 丸めが消え、最終結果が変わる）。よって採用しない。
+#[cfg(test)]
 fn resample_plane_staged(
     src: &[u8],
     w: u32,
@@ -1066,6 +1101,7 @@ fn resample_plane_staged(
 /// `offsets[i]` から `lengths[i]` 個が出力画素 `i` の担当区間。
 /// `Vec<Vec<f64>>` をやめたのは、出力画素ごとのポインタ追跡が
 /// 乗加算1回あたり約1.9ns（理論値の約5倍）を食っていたため。
+#[cfg(test)]
 pub struct WeightTable {
     pub starts: Vec<u32>,
     pub offsets: Vec<u32>,
@@ -1093,6 +1129,7 @@ pub struct WeightTable {
 /// 0.02 まで削ると 20,417ms と **逆に遅くなる**。内側ループが可変長タップ数のため、
 /// タップを減らしても反復回数ぶんの分岐と整列のコストが支配的で、
 /// LLVMが想定したベクトル化パターンから外れるためと考えられる。
+#[cfg(test)]
 fn build_weight_table(in_len: usize, out_len: usize, filter: ResizeFilter) -> WeightTable {
     let scale = in_len as f64 / out_len as f64;
     let filterscale = scale.max(1.0);
@@ -1155,6 +1192,7 @@ fn build_weight_table(in_len: usize, out_len: usize, filter: ResizeFilter) -> We
 /// table, keeping the accumulated doubles bit-identical.
 
 
+#[cfg(test)]
 fn lanczos(x: f64) -> f64 {
     if x.abs() < 1e-9 {
         return 1.0;
@@ -1284,6 +1322,26 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn resize_gray_noop_and_downscale() {
+        let src = vec![128u8; 100 * 50];
+        let (out, w, h) = resize_gray(&src, 100, 50, 200, 200, ResizeFilter::Bilinear);
+        assert_eq!((w, h), (100, 50));
+        assert_eq!(out, src);
+        let (out, w, h) = resize_gray(&src, 100, 50, 50, 50, ResizeFilter::Bilinear);
+        assert_eq!((w, h), (50, 25));
+        assert_eq!(out.len(), 50 * 25);
+        assert!(out.iter().all(|&v| v == 128));
+        let (out, w, h) = resize_gray(&[], 0, 0, 10, 10, ResizeFilter::Nearest);
+        assert_eq!((w, h), (0, 0));
+        assert!(out.is_empty());
+        for f in [ResizeFilter::Bilinear, ResizeFilter::Bicubic, ResizeFilter::Lanczos3, ResizeFilter::Nearest] {
+            let (out, w, h) = resize_gray(&src, 100, 50, 40, 40, f);
+            assert_eq!((w, h), (40, 20), "{f:?}");
+            assert_eq!(out.len(), 800);
+        }
+    }
+
     fn reference_despeckle(pixels: &mut [u8], w: usize, h: usize) {
         for min_neighbours in [2, 1] {
             let source = pixels.to_vec();

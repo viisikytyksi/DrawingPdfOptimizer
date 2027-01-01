@@ -7,8 +7,6 @@
 //! RGB raster belongs to, and performs the JPEG encoding for the colour
 //! bucket.
 
-use crate::decode;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageClass {
     Monochrome,
@@ -208,23 +206,26 @@ pub fn compress_color_jpeg(
             .encode(&rgb[..expected_len], width, height, image::ExtendedColorType::Rgb8)
             .map_err(|e| format!("compress_color_jpeg: JPEG encode failed: {e}"))?;
     } else {
-        let img = image::RgbImage::from_raw(width, height, rgb.to_vec())
-            .ok_or_else(|| "compress_color_jpeg: failed to build RgbImage".to_string())?;
-        let resized =
-            image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle);
+        let src_ref = fast_image_resize::images::ImageRef::new(width, height, rgb, fast_image_resize::PixelType::U8x3)
+            .map_err(|e| format!("compress_color_jpeg: invalid source buffer: {e}"))?;
+        let mut dst_img = fast_image_resize::images::Image::new(new_w, new_h, fast_image_resize::PixelType::U8x3);
+        let mut resizer = fast_image_resize::Resizer::new();
+        resizer
+            .resize(&src_ref, &mut dst_img, &fast_image_resize::ResizeOptions::new().resize_alg(fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Bilinear)))
+            .map_err(|e| format!("compress_color_jpeg: resize failed: {e}"))?;
         encoder
-            .encode_image(&resized)
+            .encode(dst_img.buffer(), new_w, new_h, image::ExtendedColorType::Rgb8)
             .map_err(|e| format!("compress_color_jpeg: JPEG encode failed: {e}"))?;
     }
     Ok((out, new_w, new_h))
 }
 
 /// Classify a decoded image: grayscale (no `rgb`) is Monochrome, otherwise
-/// delegate to [`classify_rgb`].
-pub fn classify_image(decoded: &decode::Decoded) -> ImageClass {
-    match &decoded.rgb {
+/// delegate to [`classify_rgb`]. Takes a borrowed slice so callers need not clone.
+pub fn classify_image(rgb: Option<&[u8]>, width: u32, height: u32) -> ImageClass {
+    match rgb {
         None => ImageClass::Monochrome,
-        Some(rgb) => classify_rgb(rgb, decoded.width, decoded.height),
+        Some(rgb) => classify_rgb(rgb, width, height),
     }
 }
 
@@ -266,12 +267,15 @@ pub fn compress_gray_jpeg(
             .encode(&gray[..expected_len], width, height, image::ExtendedColorType::L8)
             .map_err(|e| format!("compress_gray_jpeg: JPEG encode failed: {e}"))?;
     } else {
-        let img = image::GrayImage::from_raw(width, height, gray.to_vec())
-            .ok_or_else(|| "compress_gray_jpeg: failed to build GrayImage".to_string())?;
-        let resized =
-            image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle);
+        let src_ref = fast_image_resize::images::ImageRef::new(width, height, gray, fast_image_resize::PixelType::U8)
+            .map_err(|e| format!("compress_gray_jpeg: invalid source buffer: {e}"))?;
+        let mut dst_img = fast_image_resize::images::Image::new(new_w, new_h, fast_image_resize::PixelType::U8);
+        let mut resizer = fast_image_resize::Resizer::new();
+        resizer
+            .resize(&src_ref, &mut dst_img, &fast_image_resize::ResizeOptions::new().resize_alg(fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Bilinear)))
+            .map_err(|e| format!("compress_gray_jpeg: resize failed: {e}"))?;
         encoder
-            .encode_image(&resized)
+            .encode(dst_img.buffer(), new_w, new_h, image::ExtendedColorType::L8)
             .map_err(|e| format!("compress_gray_jpeg: JPEG encode failed: {e}"))?;
     }
     Ok((out, new_w, new_h))
@@ -425,6 +429,16 @@ mod tests {
         assert!(jpeg.len() > 2);
         assert_eq!(jpeg[0], 0xFF);
         assert_eq!(jpeg[1], 0xD8);
+    }
+
+    #[test]
+    fn compress_gray_downscales_large_image() {
+        let (w, h) = (4000u32, 3000u32);
+        let gray = vec![128u8; (w * h) as usize];
+        let (jpeg, new_w, new_h) = compress_gray_jpeg(&gray, w, h, 150, 85).expect("encode");
+        assert!(new_w <= 1754 && new_h <= 1240);
+        assert!(new_w < w && new_h < h);
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
     }
 
     #[test]

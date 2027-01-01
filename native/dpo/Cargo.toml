@@ -1,6 +1,6 @@
 [package]
 name = "dpo"
-version = "0.10.0"
+version = "0.10.2"
 description = "DrawingPdfOptimizer native engine (Rust)"
 license = "MIT"
 edition = "2024"
@@ -8,6 +8,7 @@ edition = "2024"
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 encoding_rs = "0.8"
+fast_image_resize = "5"
 fax = "0.3.0"
 flate2 = "1.1.10"
 hayro = { version = "0.8.0", features = ["embed-fonts", "embed-cmaps"] }

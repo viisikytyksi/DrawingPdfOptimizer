@@ -9,6 +9,7 @@ mod decode;
 mod estimate;
 mod pdf_ops;
 mod diff;
+mod hw;
 mod log;
 mod pagesize;
 mod pipeline;
@@ -94,7 +95,7 @@ fn usage() -> ! {
          \x20 --log-dir DIR          処理ログの保存先\n\
          \x20 --log-fallback-dir DIR ログを書けないときの退避先\n\
          \x20 --fullname NAME        ログに記録する氏名\n\
-         \x20 --jobs N               並列数（既定 0 = 自動）\n\
+         \x20 --jobs N               並列数（既定 0 = HW自動調整：RAM/CPUから自動選択。環境変数 DPO_JOBS でも指定可）\n\
          \x20 --resize bilinear|lanczos|bicubic|nearest  縮小方式（既定 bilinear。lanczos は約2倍遅いが Pillow 互換に近い）\n\
          \x20 --mode auto|binarize|color|lossless      最適化モード（既定 auto）\n\
          \x20 --color-dpi 150|200|300                  カラーJPEGの解像度（既定 150）\n\
@@ -293,7 +294,7 @@ fn composite_smask(doc: &Document, image_dict: &Dictionary, decoded: &mut decode
     use std::sync::atomic::Ordering;
     if let Ok(Object::Reference(mask_id)) = image_dict.get(b"SMask") {
         if let Ok(Object::Stream(mask)) = doc.get_object(*mask_id) {
-            if let Ok(mask_image) = decode::decode(&mask.dict, &mask.content) {
+            if let Ok(mask_image) = decode::decode_with_doc(doc, &mask.dict, &mask.content) {
                 let t_composite = Instant::now();
                 match decoded.rgb.as_mut() {
                     Some(rgb) => decode::composite_over_white(rgb, 3, &mask_image),
@@ -375,7 +376,11 @@ fn process_image(
     };
     let image_dict = &image_stream.dict;
     let image_data = &image_stream.content;
-    let mut decoded = decode::decode(image_dict, image_data)?;
+    let mut decoded = if mode == OptimizeMode::Binarize {
+        decode::decode_luma_with_doc(doc, image_dict, image_data)?
+    } else {
+        decode::decode_with_doc(doc, image_dict, image_data)?
+    };
     totals.decode_ms.fetch_add(t_decode.elapsed().as_millis() as u64, Ordering::Relaxed);
 
     let kind = match mode {
@@ -496,8 +501,9 @@ fn process_file(
     let outcomes: Vec<Result<ImageOutcome, String>> = if args.mode == OptimizeMode::Lossless {
         Vec::new()
     } else {
+        let threads = hw::select_worker_count(args.jobs, candidates.len());
         let thread_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(if args.jobs > 0 { args.jobs } else { rayon::current_num_threads() })
+            .num_threads(threads)
             .build()
             .map_err(|e| e.to_string())?;
         let totals = PhaseTotals::default();
@@ -517,6 +523,7 @@ fn process_file(
                 .collect()
         });
         if args.timing {
+            eprintln!("{}", hw::describe_hw(threads));
             use std::sync::atomic::Ordering;
             eprintln!(
                 "{}\n  timing: collect={}ms decode={}ms composite={}ms ops={}ms g4={}ms pixels={} ({:.2} Mpx)",
@@ -590,6 +597,7 @@ fn process_file(
         dedup_identical_images(&mut doc, &replaced);
     }
     sweep_unreferenced(&mut doc);
+    doc.compress();
 
     let target = output_path(path, args.output_dir.as_deref(), args.mode);
     if let Some(parent) = target.parent() {
@@ -754,7 +762,7 @@ fn rasterize_usage() -> ! {
         "usage: dpo rasterize [options] FILE.pdf...\n\
          \x20 --output-dir DIR   出力先フォルダ\n\
          \x20 --dpi 200|300|400  解像度（既定 300）\n\
-         \x20 --workers 1|2|4    並列数（既定 2）\n\
+         \x20 --workers 0|1|2|4  並列数（既定 2。0 = HW自動調整）\n\
          \x20 --format png|tif   出力形式（既定 png）\n\
          \x20 --tiles PX         1bit PNGをPX画素の正方形タイルへ分割し manifest.json を出力\n\
          \x20 --progress         進捗を stderr へ JSON で出す\n\
@@ -795,7 +803,7 @@ fn run_rasterize(argv: &[String]) {
             }
             "--workers" => {
                 let workers: usize = value().parse().unwrap_or_else(|_| rasterize_usage());
-                if !matches!(workers, 1 | 2 | 4) {
+                if !matches!(workers, 0 | 1 | 2 | 4) {
                     rasterize_usage();
                 }
                 options.workers = workers;

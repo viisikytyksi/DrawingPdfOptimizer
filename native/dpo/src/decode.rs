@@ -5,7 +5,7 @@
 
 use std::io::Read;
 
-use lopdf::{Dictionary, Object};
+use lopdf::{Dictionary, Document, Object};
 
 /// A decoded raster. `rgb` (3チャネル・Pillowのconvert("RGB")相当) と `gray`
 /// (単チャネル) のどちらか一方を持ち、2値化パイプラインはgrayだけを使うため、
@@ -45,10 +45,20 @@ pub fn is_one_bit_dict(dict: &Dictionary) -> bool {
 
 /// Decode one image XObject's raw stream bytes.
 pub fn decode(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
+    decode_with_doc_opt(None, dict, data)
+}
+
+/// Doc-aware variant: resolves indirect `/ColorSpace` entries (ICCBased /
+/// Indexed lookups) through `doc`.
+pub fn decode_with_doc(doc: &Document, dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
+    decode_with_doc_opt(Some(doc), dict, data)
+}
+
+fn decode_with_doc_opt(doc: Option<&Document>, dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
     let filters = filter_names(dict);
     if filters.is_empty() {
         // Raw uncompressed stream (no /Filter), e.g. PyMuPDF-embedded images.
-        return decode_uncompressed(dict, data);
+        return decode_uncompressed_with_doc(doc, dict, data);
     }
     if filters.len() != 1 {
         return Err(format!(
@@ -61,13 +71,55 @@ pub fn decode(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
     }
     match filters[0].as_slice() {
         b"DCTDecode" => decode_jpeg(data),
-        b"FlateDecode" => decode_flate(dict, data),
+        b"FlateDecode" => decode_flate_with_doc(doc, dict, data),
         b"CCITTFaxDecode" => decode_ccitt(dict, data),
         other => Err(format!(
             "unsupported filter {:?}",
             String::from_utf8_lossy(other)
         )),
     }
+}
+
+/// Doc-aware variant of [`decode_luma`].
+pub fn decode_luma_with_doc(doc: &Document, dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
+    decode_luma_opt(Some(doc), dict, data)
+}
+
+/// Decode a JPEG directly to luma (single channel) when possible.
+/// Used by the Binarize path, which only needs gray.
+#[allow(dead_code)]
+pub fn decode_luma(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
+    decode_luma_opt(None, dict, data)
+}
+
+fn decode_luma_opt(doc: Option<&Document>, dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
+    let filters = filter_names(dict);
+    if filters.len() == 1 && filters[0].as_slice() == b"DCTDecode" {
+        let options = zune_jpeg::zune_core::options::DecoderOptions::new_fast()
+            .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::Luma);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(data), options);
+        let pixels = decoder
+            .decode()
+            .map_err(|e| format!("JPEG decode failed: {e}"))?;
+        let info = decoder
+            .info()
+            .ok_or_else(|| "JPEG header not decoded".to_string())?;
+        let (width, height) = (info.width as u32, info.height as u32);
+        if pixels.len() != (width * height) as usize {
+            return Err(format!(
+                "unsupported JPEG luma layout: {} bytes for {width}x{height} (components={})",
+                pixels.len(),
+                info.components
+            ));
+        }
+        return Ok(Decoded {
+            rgb: None,
+            gray: Some(pixels),
+            width,
+            height,
+        });
+    }
+    decode_with_doc_opt(doc, dict, data)
 }
 
 fn decode_jpeg(data: &[u8]) -> Result<Decoded, String> {
@@ -101,7 +153,7 @@ fn decode_jpeg(data: &[u8]) -> Result<Decoded, String> {
     }
 }
 
-fn decode_flate(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
+fn decode_flate_with_doc(doc: Option<&Document>, dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
     let mut inflater = flate2::read::ZlibDecoder::new(data);
     let mut raw = Vec::new();
     inflater
@@ -109,7 +161,8 @@ fn decode_flate(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
         .map_err(|e| format!("FlateDecode failed: {e}"))?;
 
     let bits = integer(dict, b"BitsPerComponent").unwrap_or(8).clamp(1, 16) as u32;
-    let colors = color_components(dict);
+    let info = resolve_color_space(doc, dict);
+    let colors = info.components();
     let columns = integer(dict, b"Columns").unwrap_or(0) as usize;
     let rows = integer(dict, b"Rows").unwrap_or(0) as usize;
 
@@ -121,7 +174,13 @@ fn decode_flate(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
             } else {
                 integer(dict, b"Width").unwrap_or(0) as usize
             };
-            let colors = integer(&parms, b"Colors").unwrap_or(colors as i64) as usize;
+            // Indexed streams store one index per pixel, so the predictor
+            // operates on a single component regardless of the base space.
+            let colors = if matches!(info, ColorSpaceInfo::Indexed { .. }) {
+                1
+            } else {
+                integer(&parms, b"Colors").unwrap_or(colors as i64) as usize
+            };
             let parm_bits = integer(&parms, b"BitsPerComponent").unwrap_or(bits as i64) as u32;
             raw = undo_predictor(
                 &raw,
@@ -135,18 +194,25 @@ fn decode_flate(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
         }
     }
 
-    decode_uncompressed(dict, &raw)
+    decode_uncompressed_with_info(dict, &raw, info)
 }
 
-/// Parse raw (already inflated or uncompressed) sample bytes into a `Decoded`.
-fn decode_uncompressed(dict: &Dictionary, raw: &[u8]) -> Result<Decoded, String> {
+fn decode_uncompressed_with_doc(doc: Option<&Document>, dict: &Dictionary, raw: &[u8]) -> Result<Decoded, String> {
+    let info = resolve_color_space(doc, dict);
+    decode_uncompressed_with_info(dict, raw, info)
+}
+
+fn decode_uncompressed_with_info(dict: &Dictionary, raw: &[u8], info: ColorSpaceInfo) -> Result<Decoded, String> {
     let bits = integer(dict, b"BitsPerComponent").unwrap_or(8).clamp(1, 16) as u32;
-    let colors = color_components(dict);
     let width = integer(dict, b"Width").unwrap_or(0) as u32;
     let height = integer(dict, b"Height").unwrap_or(0) as u32;
     if width == 0 || height == 0 {
         return Err("image without dimensions".to_string());
     }
+    if let ColorSpaceInfo::Indexed { base_components, hival, palette } = info {
+        return decode_indexed(raw, width, height, bits, base_components, hival, &palette);
+    }
+    let colors = info.components();
     // グレースケール(1成分)と1bitはgrayのまま返す（2値化はgrayのみのため）。
     // bit 1-8 の1成分は直接8bit grayへ展開、8bit 3/4成分などは従来のRGB経路。
     if colors == 1 && matches!(bits, 1 | 2 | 4 | 8) {
@@ -165,6 +231,85 @@ fn decode_uncompressed(dict: &Dictionary, raw: &[u8]) -> Result<Decoded, String>
         width,
         height,
     })
+}
+
+/// Expand packed 1-component pixel indices through an `/Indexed` palette.
+/// Rows are padded to a byte boundary (MSB-first packing).
+fn decode_indexed(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    bits: u32,
+    base_components: u32,
+    hival: u32,
+    palette: &[u8],
+) -> Result<Decoded, String> {
+    if !matches!(bits, 1 | 2 | 4 | 8) {
+        return Err(format!("unsupported Indexed layout: {bits} bits"));
+    }
+    let count = (width * height) as usize;
+    let mut indices = vec![0u32; count];
+    match bits {
+        8 => {
+            if raw.len() < count {
+                return Err(format!(
+                    "FlateDecode produced {} bytes, expected {count}",
+                    raw.len()
+                ));
+            }
+            indices.copy_from_slice(&raw[..count].iter().map(|&b| b as u32).collect::<Vec<_>>());
+        }
+        1 | 2 | 4 => {
+            let per_byte = (8 / bits) as usize;
+            let row_bytes = (width as usize * bits as usize + 7) / 8;
+            let max = (1u32 << bits) - 1;
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let byte = raw.get(y * row_bytes + x / per_byte).copied().unwrap_or(0);
+                    let shift = 8 - bits as usize - (x % per_byte) * bits as usize;
+                    indices[y * width as usize + x] = ((byte >> shift) & max as u8) as u32;
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    match base_components {
+        1 => {
+            let mut gray = vec![0u8; count];
+            for (i, &idx) in indices.iter().enumerate() {
+                gray[i] = palette.get(idx.min(hival) as usize).copied().unwrap_or(0);
+            }
+            Ok(Decoded { rgb: None, gray: Some(gray), width, height })
+        }
+        3 => {
+            let mut rgb = vec![0u8; count * 3];
+            for (i, &idx) in indices.iter().enumerate() {
+                let base = idx.min(hival) as usize * 3;
+                for c in 0..3 {
+                    rgb[i * 3 + c] = palette.get(base + c).copied().unwrap_or(0);
+                }
+            }
+            Ok(Decoded { rgb: Some(rgb), gray: None, width, height })
+        }
+        4 => {
+            let mut rgb = vec![0u8; count * 3];
+            for (i, &idx) in indices.iter().enumerate() {
+                let base = idx.min(hival) as usize * 4;
+                let (c, m, y, k) = (
+                    palette.get(base).copied().unwrap_or(255) as u32,
+                    palette.get(base + 1).copied().unwrap_or(255) as u32,
+                    palette.get(base + 2).copied().unwrap_or(255) as u32,
+                    palette.get(base + 3).copied().unwrap_or(255) as u32,
+                );
+                // Same CMYK-to-RGB formula as `samples_to_rgb`.
+                rgb[i * 3] = (255 - (c + k).min(255)) as u8;
+                rgb[i * 3 + 1] = (255 - (m + k).min(255)) as u8;
+                rgb[i * 3 + 2] = (255 - (y + k).min(255)) as u8;
+            }
+            Ok(Decoded { rgb: Some(rgb), gray: None, width, height })
+        }
+        other => Err(format!("unsupported Indexed base: {other} components")),
+    }
 }
 
 fn decode_ccitt(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
@@ -222,14 +367,145 @@ fn decode_parms(dict: &Dictionary) -> Option<Dictionary> {
     }
 }
 
-fn color_components(dict: &Dictionary) -> u32 {
-    match dict.get(b"ColorSpace") {
-        Ok(Object::Name(name)) => match name.as_slice() {
-            b"DeviceGray" | b"G" | b"CalGray" => 1,
-            b"DeviceCMYK" | b"CMYK" => 4,
-            _ => 3,
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColorSpaceInfo {
+    Gray,
+    Rgb,
+    Cmyk,
+    Indexed {
+        base_components: u32,
+        hival: u32,
+        palette: Vec<u8>,
+    },
+}
+
+impl ColorSpaceInfo {
+    /// Components per pixel in the *stored* data. Indexed stores one index
+    /// per pixel, so this is 1 even when the base space has more.
+    fn components(&self) -> u32 {
+        match self {
+            ColorSpaceInfo::Gray => 1,
+            ColorSpaceInfo::Rgb => 3,
+            ColorSpaceInfo::Cmyk => 4,
+            ColorSpaceInfo::Indexed { .. } => 1,
+        }
+    }
+}
+
+fn name_components(name: &[u8]) -> Option<ColorSpaceInfo> {
+    match name {
+        b"DeviceGray" | b"G" | b"CalGray" => Some(ColorSpaceInfo::Gray),
+        b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(ColorSpaceInfo::Rgb),
+        b"DeviceCMYK" | b"CMYK" => Some(ColorSpaceInfo::Cmyk),
+        _ => None,
+    }
+}
+
+/// Resolve `/ColorSpace`, following indirect references when `doc` is given.
+/// Unresolvable / unknown spaces fall back to RGB (the historical default).
+fn resolve_color_space(doc: Option<&Document>, dict: &Dictionary) -> ColorSpaceInfo {
+    let Ok(raw) = dict.get(b"ColorSpace") else {
+        return ColorSpaceInfo::Rgb;
+    };
+    resolve_color_space_object(doc, raw, 0)
+}
+
+fn resolve_color_space_object(doc: Option<&Document>, obj: &Object, depth: usize) -> ColorSpaceInfo {
+    if depth > 8 {
+        return ColorSpaceInfo::Rgb;
+    }
+    match obj {
+        Object::Name(name) => name_components(name).unwrap_or(ColorSpaceInfo::Rgb),
+        Object::Reference(id) => match doc.and_then(|d| d.get_object(*id).ok()) {
+            Some(resolved) => resolve_color_space_object(doc, resolved, depth + 1),
+            None => ColorSpaceInfo::Rgb,
         },
-        _ => 3,
+        Object::Array(items) => resolve_color_space_array(doc, items, depth),
+        _ => ColorSpaceInfo::Rgb,
+    }
+}
+
+fn resolve_color_space_array(doc: Option<&Document>, items: &[Object], depth: usize) -> ColorSpaceInfo {
+    let Some(first) = items.first() else {
+        return ColorSpaceInfo::Rgb;
+    };
+    let first_name = match first {
+        Object::Name(name) => name.clone(),
+        Object::Reference(id) => match doc.and_then(|d| d.get_object(*id).ok()) {
+            Some(Object::Name(name)) => name.clone(),
+            _ => return ColorSpaceInfo::Rgb,
+        },
+        _ => return ColorSpaceInfo::Rgb,
+    };
+    match first_name.as_slice() {
+        b"ICCBased" => {
+            if let Some(second) = items.get(1) {
+                if let Some(n) = icc_n(doc, second) {
+                    return match n {
+                        1 => ColorSpaceInfo::Gray,
+                        3 => ColorSpaceInfo::Rgb,
+                        4 => ColorSpaceInfo::Cmyk,
+                        _ => ColorSpaceInfo::Rgb,
+                    };
+                }
+            }
+            ColorSpaceInfo::Rgb
+        }
+        b"CalGray" => ColorSpaceInfo::Gray,
+        b"CalRGB" => ColorSpaceInfo::Rgb,
+        b"Indexed" | b"I" => {
+            let (Some(base), Some(hival_obj), Some(lookup)) =
+                (items.get(1), items.get(2), items.get(3))
+            else {
+                return ColorSpaceInfo::Rgb;
+            };
+            let base_components = resolve_color_space_object(doc, base, depth + 1).components();
+            // For an Indexed base the stored components are the base's
+            // components (Gray=1, RGB=3, CMYK=4, ICCBased=/N) — but
+            // `components()` returns 1 for a nested Indexed, which is
+            // also correct for that (degenerate) case.
+            let hival = match hival_obj {
+                Object::Integer(n) => (*n).clamp(0, 255) as u32,
+                Object::Real(n) => (*n as i64).clamp(0, 255) as u32,
+                Object::Reference(id) => match doc.and_then(|d| d.get_object(*id).ok()) {
+                    Some(Object::Integer(n)) => (*n).clamp(0, 255) as u32,
+                    Some(Object::Real(n)) => (*n as i64).clamp(0, 255) as u32,
+                    _ => return ColorSpaceInfo::Rgb,
+                },
+                _ => return ColorSpaceInfo::Rgb,
+            };
+            let Some(palette) = resolve_lookup(doc, lookup) else {
+                return ColorSpaceInfo::Rgb;
+            };
+            ColorSpaceInfo::Indexed { base_components, hival, palette }
+        }
+        _ => ColorSpaceInfo::Rgb,
+    }
+}
+
+/// Read `/N` from an ICCBased stream (direct or indirect).
+fn icc_n(doc: Option<&Document>, obj: &Object) -> Option<i64> {
+    let stream = match obj {
+        Object::Stream(stream) => stream,
+        Object::Reference(id) => match doc.and_then(|d| d.get_object(*id).ok())? {
+            Object::Stream(stream) => stream,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    integer(&stream.dict, b"N")
+}
+
+fn resolve_lookup(doc: Option<&Document>, obj: &Object) -> Option<Vec<u8>> {
+    match obj {
+        Object::String(bytes, _) => Some(bytes.clone()),
+        Object::Stream(stream) => Some(stream.decompressed_content().unwrap_or_else(|_| stream.content.clone())),
+        Object::Reference(id) => match doc.and_then(|d| d.get_object(*id).ok())? {
+            Object::String(bytes, _) => Some(bytes.clone()),
+            Object::Stream(stream) => Some(stream.decompressed_content().unwrap_or_else(|_| stream.content.clone())),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -470,5 +746,192 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (3, 1));
         assert_eq!(decoded.gray.as_deref(), Some(raw.as_slice()));
         assert!(decoded.rgb.is_none());
+    }
+
+    fn indexed_dict(width: i64, height: i64, bits: i64, base: Object, hival: i64, lookup: Object) -> Dictionary {
+        let mut dict = Dictionary::new();
+        dict.set("Width", Object::Integer(width));
+        dict.set("Height", Object::Integer(height));
+        dict.set("BitsPerComponent", Object::Integer(bits));
+        dict.set(
+            "ColorSpace",
+            Object::Array(vec![
+                Object::Name(b"Indexed".to_vec()),
+                base,
+                Object::Integer(hival),
+                lookup,
+            ]),
+        );
+        dict
+    }
+
+    fn rgb_palette() -> Vec<u8> {
+        // 0: red, 1: green, 2: blue
+        vec![255, 0, 0, 0, 255, 0, 0, 0, 255]
+    }
+
+    fn flate_compress(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(data).expect("flate encode");
+        encoder.finish().expect("flate finish")
+    }
+
+    #[test]
+    fn decode_indexed_8bit_rgb_palette() {
+        // Direct String lookup, uncompressed.
+        let dict = indexed_dict(
+            2,
+            1,
+            8,
+            Object::Name(b"DeviceRGB".to_vec()),
+            2,
+            Object::String(rgb_palette(), lopdf::StringFormat::Literal),
+        );
+        let decoded = decode(&dict, &[1, 0]).expect("indexed 8-bit direct");
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgb.as_deref(), Some(&[0, 255, 0, 255, 0, 0][..]));
+        assert!(decoded.gray.is_none());
+
+        // Indirect Stream lookup (FlateDecode-compressed palette), via doc.
+        let mut doc = Document::new();
+        let mut palette_dict = Dictionary::new();
+        palette_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let palette_id = doc.add_object(Object::Stream(lopdf::Stream::new(palette_dict, flate_compress(&rgb_palette()))));
+        let dict = indexed_dict(
+            2,
+            1,
+            8,
+            Object::Name(b"DeviceRGB".to_vec()),
+            2,
+            Object::Reference(palette_id),
+        );
+        // FlateDecode image data as well.
+        let mut dict = dict;
+        dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let decoded = decode_with_doc(&doc, &dict, &flate_compress(&[2, 1])).expect("indexed 8-bit indirect");
+        assert_eq!(decoded.rgb.as_deref(), Some(&[0, 0, 255, 0, 255, 0][..]));
+
+        // Index above hival is clamped.
+        let dict = indexed_dict(
+            1,
+            1,
+            8,
+            Object::Name(b"DeviceRGB".to_vec()),
+            1,
+            Object::String(rgb_palette(), lopdf::StringFormat::Literal),
+        );
+        let decoded = decode(&dict, &[255]).expect("indexed clamp");
+        assert_eq!(decoded.rgb.as_deref(), Some(&[0, 255, 0][..]));
+    }
+
+    #[test]
+    fn decode_indexed_4bit_rgb_palette() {
+        // Width 3 (odd): each row is 2 bytes, second byte padded with 4 zero bits.
+        // Row 0 indices [0,1,2] -> 0000 0001 0010 0000 = 0x01, 0x20
+        // Row 1 indices [2,1,0] -> 0010 0001 0000 0000 = 0x21, 0x00
+        let dict = indexed_dict(
+            3,
+            2,
+            4,
+            Object::Name(b"DeviceRGB".to_vec()),
+            2,
+            Object::String(rgb_palette(), lopdf::StringFormat::Literal),
+        );
+        let decoded = decode(&dict, &[0x01, 0x20, 0x21, 0x00]).expect("indexed 4-bit");
+        assert_eq!((decoded.width, decoded.height), (3, 2));
+        assert_eq!(
+            decoded.rgb.as_deref(),
+            Some(&[
+                255, 0, 0, 0, 255, 0, 0, 0, 255, // red, green, blue
+                0, 0, 255, 0, 255, 0, 255, 0, 0, // blue, green, red
+            ][..])
+        );
+    }
+
+    #[test]
+    fn decode_indexed_gray_and_cmyk_palettes() {
+        // Gray base: palette values are gray levels.
+        let dict = indexed_dict(
+            2,
+            1,
+            8,
+            Object::Name(b"DeviceGray".to_vec()),
+            1,
+            Object::String(vec![10, 200], lopdf::StringFormat::Literal),
+        );
+        let decoded = decode(&dict, &[1, 0]).expect("indexed gray");
+        assert_eq!(decoded.gray.as_deref(), Some(&[200, 10][..]));
+        assert!(decoded.rgb.is_none());
+
+        // CMYK base: (0,0,0,0) -> white, (255,0,0,0) -> cyan-ish (0,255,255).
+        let dict = indexed_dict(
+            2,
+            1,
+            8,
+            Object::Name(b"DeviceCMYK".to_vec()),
+            1,
+            Object::String(vec![0, 0, 0, 0, 255, 0, 0, 0], lopdf::StringFormat::Literal),
+        );
+        let decoded = decode(&dict, &[0, 1]).expect("indexed cmyk");
+        assert_eq!(decoded.rgb.as_deref(), Some(&[255, 255, 255, 0, 255, 255][..]));
+    }
+
+    fn icc_dict(width: i64, height: i64, bits: i64, n: i64, indirect: bool) -> (Document, Dictionary) {
+        let mut doc = Document::new();
+        let mut icc_dict = Dictionary::new();
+        icc_dict.set("N", Object::Integer(n));
+        let stream = lopdf::Stream::new(icc_dict, b"fake-icc-profile".to_vec());
+        let second = if indirect {
+            Object::Reference(doc.add_object(Object::Stream(stream)))
+        } else {
+            Object::Stream(stream)
+        };
+        let mut dict = Dictionary::new();
+        dict.set("Width", Object::Integer(width));
+        dict.set("Height", Object::Integer(height));
+        dict.set("BitsPerComponent", Object::Integer(bits));
+        dict.set("ColorSpace", Object::Array(vec![Object::Name(b"ICCBased".to_vec()), second]));
+        (doc, dict)
+    }
+
+    #[test]
+    fn decode_iccbased_gray_and_rgb() {
+        // N=1 -> gray (direct stream).
+        let (doc, dict) = icc_dict(3, 1, 8, 1, false);
+        let decoded = decode_with_doc(&doc, &dict, &[0, 128, 255]).expect("iccbased gray");
+        assert_eq!(decoded.gray.as_deref(), Some(&[0, 128, 255][..]));
+        assert!(decoded.rgb.is_none());
+
+        // N=3 -> RGB (indirect stream).
+        let (doc, dict) = icc_dict(2, 1, 8, 3, true);
+        let raw = vec![255, 0, 0, 0, 255, 0];
+        let decoded = decode_with_doc(&doc, &dict, &raw).expect("iccbased rgb");
+        assert_eq!(decoded.rgb.as_deref(), Some(raw.as_slice()));
+        assert!(decoded.gray.is_none());
+
+        // N=4 -> CMYK.
+        let (doc, dict) = icc_dict(1, 1, 8, 4, false);
+        let decoded = decode_with_doc(&doc, &dict, &[0, 0, 0, 0]).expect("iccbased cmyk");
+        assert_eq!(decoded.rgb.as_deref(), Some(&[255, 255, 255][..]));
+    }
+
+    #[test]
+    fn decode_indexed_base_via_iccbased() {
+        // Indexed over an ICCBased base with N=3.
+        let mut doc = Document::new();
+        let mut icc_dict = Dictionary::new();
+        icc_dict.set("N", Object::Integer(3));
+        let icc_id = doc.add_object(Object::Stream(lopdf::Stream::new(icc_dict, b"profile".to_vec())));
+        let dict = indexed_dict(
+            1,
+            1,
+            8,
+            Object::Array(vec![Object::Name(b"ICCBased".to_vec()), Object::Reference(icc_id)]),
+            0,
+            Object::String(vec![9, 8, 7], lopdf::StringFormat::Literal),
+        );
+        let decoded = decode_with_doc(&doc, &dict, &[0]).expect("indexed over icc");
+        assert_eq!(decoded.rgb.as_deref(), Some(&[9, 8, 7][..]));
     }
 }
