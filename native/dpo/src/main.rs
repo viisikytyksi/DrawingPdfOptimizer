@@ -4,13 +4,16 @@
 //! JSON, same stderr progress events and the same Shift_JIS processing log, so
 //! `gui.ps1` can drive either engine.
 
+mod color;
 mod decode;
+mod estimate;
+mod pdf_ops;
 mod diff;
 mod log;
+mod pagesize;
 mod pipeline;
 mod rasterize;
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,12 +23,41 @@ use fax::encoder::Encoder;
 use fax::{Color, VecWriter};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
+use estimate::estimate_file;
 use log::ProcessingLog;
+use pdf_ops::{
+    collect_images, dedup_identical_images, has_signature, strip_metadata, sweep_unreferenced,
+    ImageRef,
+};
 use pipeline::Options;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptimizeMode {
+    Auto,
+    Binarize,
+    Color,
+    Lossless,
+}
+
+impl OptimizeMode {
+    fn as_str(&self) -> &'static str {
+        match self {
+            OptimizeMode::Auto => "auto",
+            OptimizeMode::Binarize => "binarize",
+            OptimizeMode::Color => "color",
+            OptimizeMode::Lossless => "lossless",
+        }
+    }
+}
+
 struct Args {
+    mode: OptimizeMode,
+    color_dpi: u32,
+    jpeg_quality: u8,
+    page_size: pagesize::PageSizeTarget,
+    estimate: bool,
     inputs: Vec<PathBuf>,
     output_dir: Option<PathBuf>,
     dpi: u32,
@@ -64,6 +96,11 @@ fn usage() -> ! {
          \x20 --fullname NAME        ログに記録する氏名\n\
          \x20 --jobs N               並列数（既定 0 = 自動）\n\
          \x20 --resize bilinear|lanczos|bicubic|nearest  縮小方式（既定 bilinear。lanczos は約2倍遅いが Pillow 互換に近い）\n\
+         \x20 --mode auto|binarize|color|lossless      最適化モード（既定 auto）\n\
+         \x20 --color-dpi 150|200|300                  カラーJPEGの解像度（既定 150）\n\
+         \x20 --jpeg-quality N                         JPEG品質 50..=95（既定 80）\n\
+         \x20 --page-size none|a4|a3|a2|auto           ページサイズ統一（既定 none）\n\
+         \x20 --estimate                               出力サイズを推定するだけ（ファイルを作成しない）\n\\
          \x20 --version              版数を表示"
     );
     std::process::exit(2)
@@ -71,6 +108,11 @@ fn usage() -> ! {
 
 fn parse_args() -> Args {
     let mut args = Args {
+        mode: OptimizeMode::Auto,
+        color_dpi: 150,
+        jpeg_quality: 80,
+        page_size: pagesize::PageSizeTarget::None,
+        estimate: false,
         inputs: Vec::new(),
         output_dir: None,
         dpi: 300,
@@ -135,6 +177,30 @@ fn parse_args() -> Args {
                     _ => usage(),
                 };
             }
+            "--mode" => {
+                args.mode = match value().as_str() {
+                    "auto" => OptimizeMode::Auto,
+                    "binarize" => OptimizeMode::Binarize,
+                    "color" => OptimizeMode::Color,
+                    "lossless" => OptimizeMode::Lossless,
+                    _ => usage(),
+                };
+            }
+            "--color-dpi" => {
+                let dpi: u32 = value().parse().unwrap_or_else(|_| usage());
+                if !matches!(dpi, 150 | 200 | 300) {
+                    usage();
+                }
+                args.color_dpi = dpi;
+            }
+            "--jpeg-quality" => {
+                args.jpeg_quality = value().parse::<u8>().unwrap_or(80).clamp(50, 95);
+            }
+            "--page-size" => {
+                args.page_size = pagesize::PageSizeTarget::parse(&value())
+                    .unwrap_or_else(|| usage());
+            }
+            "--estimate" => args.estimate = true,
             "--version" | "-V" => {
                 println!("{VERSION}");
                 std::process::exit(0)
@@ -151,8 +217,9 @@ fn parse_args() -> Args {
     args
 }
 
-/// `cli.py::output_path` — `<stem>_2値化.pdf`, adding `_2`, `_3`, ... if taken.
-fn output_path(source: &Path, folder: Option<&Path>) -> PathBuf {
+/// `cli.py::output_path` — `<stem>_2値化.pdf` for Binarize, `<stem>_軽量化.pdf`
+/// otherwise, adding `_2`, `_3`, ... if taken.
+fn output_path(source: &Path, folder: Option<&Path>, mode: OptimizeMode) -> PathBuf {
     let dir = match folder {
         Some(dir) => dir.to_path_buf(),
         None => source.parent().map(Path::to_path_buf).unwrap_or_default(),
@@ -161,105 +228,32 @@ fn output_path(source: &Path, folder: Option<&Path>) -> PathBuf {
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    let mut candidate = dir.join(format!("{stem}_2値化.pdf"));
+    let suffix = match mode {
+        OptimizeMode::Binarize => "_2値化",
+        OptimizeMode::Auto | OptimizeMode::Color | OptimizeMode::Lossless => "_軽量化",
+    };
+    let mut candidate = dir.join(format!("{stem}{suffix}.pdf"));
     let mut number = 2;
     while candidate.exists() {
-        candidate = dir.join(format!("{stem}_2値化_{number}.pdf"));
+        candidate = dir.join(format!("{stem}{suffix}_{number}.pdf"));
         number += 1;
     }
     candidate
 }
 
-struct ImageRef {
-    id: ObjectId,
-    width: u32,
-    height: u32,
-    one_bit: bool,
+
+#[derive(Debug)]
+enum OutcomeKind {
+    Binarized { width: u32, height: u32, g4: Vec<u8> },
+    ColorJpeg { width: u32, height: u32, jpeg: Vec<u8>, is_gray: bool },
+    KeptOriginal,
 }
 
 struct ImageOutcome {
     index: usize,
-    width: u32,
-    height: u32,
-    g4: Vec<u8>,
-    _threshold: i32,
+    kind: OutcomeKind,
 }
 
-fn resolve_resources(doc: &Document, page_id: ObjectId) -> Result<Option<Dictionary>, String> {
-    let mut current = Some(page_id);
-    let mut guard = 0;
-    while let Some(id) = current {
-        guard += 1;
-        if guard > 512 {
-            return Err("page tree loop".into());
-        }
-        let Object::Dictionary(dict) = doc
-            .get_object(id)
-            .map_err(|e| format!("page object {id:?}: {e}"))?
-        else {
-            return Ok(None);
-        };
-        match dict.get(b"Resources") {
-            Ok(Object::Reference(rid)) => {
-                return match doc.get_object(*rid) {
-                    Ok(Object::Dictionary(inner)) => Ok(Some(inner.clone())),
-                    _ => Ok(None),
-                }
-            }
-            Ok(Object::Dictionary(inner)) => return Ok(Some(inner.clone())),
-            _ => {}
-        }
-        current = match dict.get(b"Parent") {
-            Ok(Object::Reference(parent)) => Some(*parent),
-            _ => None,
-        };
-    }
-    Ok(None)
-}
-
-/// Collect image XObjects in page order, deduplicated by object id.
-/// Stream bytes and dictionaries remain owned by `doc` and are read by workers.
-fn collect_images(doc: &Document) -> Result<Vec<ImageRef>, String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for (_page_number, page_id) in doc.get_pages() {
-        let Some(resources) = resolve_resources(doc, page_id)? else {
-            continue;
-        };
-        let xobjects = match resources.get(b"XObject") {
-            Ok(Object::Reference(id)) => match doc.get_object(*id) {
-                Ok(Object::Dictionary(dict)) => dict,
-                _ => continue,
-            },
-            Ok(Object::Dictionary(dict)) => dict,
-            _ => continue,
-        };
-        for (_name, value) in xobjects.iter() {
-            let Object::Reference(id) = value else { continue };
-            if !seen.insert(*id) {
-                continue;
-            }
-            let Ok(Object::Stream(stream)) = doc.get_object(*id) else {
-                continue;
-            };
-            let subtype = stream
-                .dict
-                .get(b"Subtype")
-                .and_then(Object::as_name)
-                .unwrap_or(b"");
-            if subtype != b"Image" {
-                continue;
-            }
-            out.push(ImageRef {
-                id: *id,
-                width: decode::integer(&stream.dict, b"Width").unwrap_or(0).max(0) as u32,
-                height: decode::integer(&stream.dict, b"Height").unwrap_or(0).max(0) as u32,
-                one_bit: decode::is_one_bit_dict(&stream.dict),
-            });
-        }
-    }
-    Ok(out)
-}
 
 /// Encode row-major packed black bits as CCITT G4 without materializing byte pixels.
 fn encode_g4(black_bits: &[u64], width: usize, height: usize) -> Vec<u8> {
@@ -295,30 +289,8 @@ struct PhaseTotals {
     pixels: std::sync::atomic::AtomicU64,
 }
 
-/// Decode + prepare one image. Runs inside the rayon pool.
-fn process_image(
-    index: usize,
-    image: &ImageRef,
-    doc: &Document,
-    opts: &Options,
-    totals: &PhaseTotals,
-) -> Result<ImageOutcome, String> {
+fn composite_smask(doc: &Document, image_dict: &Dictionary, decoded: &mut decode::Decoded, totals: &PhaseTotals) {
     use std::sync::atomic::Ordering;
-    let t_decode = Instant::now();
-    let image_stream = doc
-        .get_object(image.id)
-        .map_err(|e| format!("image object {:?}: {e}", image.id))?;
-    let Object::Stream(image_stream) = image_stream else {
-        return Err(format!("image object {:?} is not a stream", image.id));
-    };
-    let image_dict = &image_stream.dict;
-    let image_data = &image_stream.content;
-    let mut decoded = decode::decode(image_dict, image_data)?;
-    totals
-        .decode_ms
-        .fetch_add(t_decode.elapsed().as_millis() as u64, Ordering::Relaxed);
-
-    // pypdf composites an /SMask into the image before the Python engine sees it.
     if let Ok(Object::Reference(mask_id)) = image_dict.get(b"SMask") {
         if let Ok(Object::Stream(mask)) = doc.get_object(*mask_id) {
             if let Ok(mask_image) = decode::decode(&mask.dict, &mask.content) {
@@ -331,98 +303,114 @@ fn process_image(
                         }
                     }
                 }
-                totals
-                    .composite_ms
-                    .fetch_add(t_composite.elapsed().as_millis() as u64, Ordering::Relaxed);
+                totals.composite_ms.fetch_add(t_composite.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
         }
     }
-    let t_ops = Instant::now();
+}
 
+fn binarize_pipeline(mut decoded: decode::Decoded, opts: &Options, totals: &PhaseTotals) -> Result<OutcomeKind, String> {
+    use std::sync::atomic::Ordering;
+    let t_ops = Instant::now();
     let (max_width, max_height) = pipeline::a3_pixel_box(decoded.width, decoded.height, opts.dpi);
-    // 2値化はgrayチャネルだけで動く。decodeでgrayが得られたものはそのまま、
-    // RGBのものはRチャネルを取り出す。画素値はどちらも従来と同一。
     let gray: Vec<u8> = match decoded.gray.take() {
         Some(gray) => gray,
         None => {
-            let rgb = decoded
-                .rgb
-                .take()
-                .ok_or_else(|| "decoded image has no channel".to_string())?;
+            let rgb = decoded.rgb.take().ok_or_else(|| "decoded image has no channel".to_string())?;
             let t_gray = Instant::now();
             let gray: Vec<u8> = rgb.iter().step_by(3).copied().collect();
             pipeline::timing::add(&pipeline::timing::GRAY, t_gray.elapsed());
             gray
         }
     };
-    let (gray, width, height) = pipeline::resize_gray(
-        &gray,
-        decoded.width,
-        decoded.height,
-        max_width,
-        max_height,
-        opts.resize_filter,
-    );
+    let (gray, width, height) = pipeline::resize_gray(&gray, decoded.width, decoded.height, max_width, max_height, opts.resize_filter);
     let binary = pipeline::binarize_gray(gray, width, height, opts);
-    totals
-        .ops_ms
-        .fetch_add(t_ops.elapsed().as_millis() as u64, Ordering::Relaxed);
-    totals
-        .pixels
-        .fetch_add((width as u64) * (height as u64), Ordering::Relaxed);
+    totals.ops_ms.fetch_add(t_ops.elapsed().as_millis() as u64, Ordering::Relaxed);
+    totals.pixels.fetch_add((width as u64) * (height as u64), Ordering::Relaxed);
     let t_encode = Instant::now();
     let g4 = encode_g4(&binary.black_bits, binary.w as usize, binary.h as usize);
-    totals
-        .encode_ms
-        .fetch_add(t_encode.elapsed().as_millis() as u64, Ordering::Relaxed);
-    Ok(ImageOutcome {
-        index,
-        width: binary.w,
-        height: binary.h,
-        g4,
-        _threshold: binary.threshold,
-    })
+    totals.encode_ms.fetch_add(t_encode.elapsed().as_millis() as u64, Ordering::Relaxed);
+    Ok(OutcomeKind::Binarized { width: binary.w, height: binary.h, g4 })
+}
+
+fn color_compress(decoded: decode::Decoded, image: &ImageRef, color_dpi: u32, quality: u8) -> Result<OutcomeKind, String> {
+    let (jpeg, width, height, is_gray) = if let Some(rgb) = decoded.rgb {
+        let (jpeg, w, h) = color::compress_color_jpeg(&rgb, decoded.width, decoded.height, color_dpi, quality)?;
+        (jpeg, w, h, false)
+    } else if let Some(gray) = decoded.gray {
+        let (jpeg, w, h) = color::compress_gray_jpeg(&gray, decoded.width, decoded.height, color_dpi, quality)?;
+        (jpeg, w, h, true)
+    } else {
+        return Err("decoded image has no channel".to_string());
+    };
+    if jpeg.len() * 100 < image.raw_len * 95 {
+        Ok(OutcomeKind::ColorJpeg { width, height, jpeg, is_gray })
+    } else {
+        Ok(OutcomeKind::KeptOriginal)
+    }
+}
+
+/// Decode + prepare one image. Runs inside the rayon pool.
+fn process_image(
+    index: usize,
+    image: &ImageRef,
+    doc: &Document,
+    opts: &Options,
+    totals: &PhaseTotals,
+    mode: OptimizeMode,
+    color_dpi: u32,
+    jpeg_quality: u8,
+) -> Result<ImageOutcome, String> {
+    use std::sync::atomic::Ordering;
+    if mode == OptimizeMode::Lossless {
+        return Ok(ImageOutcome { index, kind: OutcomeKind::KeptOriginal });
+    }
+    if mode == OptimizeMode::Color && image.has_smask {
+        return Ok(ImageOutcome { index, kind: OutcomeKind::KeptOriginal });
+    }
+    let t_decode = Instant::now();
+    let image_stream = doc.get_object(image.id).map_err(|e| format!("image object {:?}: {e}", image.id))?;
+    let Object::Stream(image_stream) = image_stream else {
+        return Err(format!("image object {:?} is not a stream", image.id));
+    };
+    let image_dict = &image_stream.dict;
+    let image_data = &image_stream.content;
+    let mut decoded = decode::decode(image_dict, image_data)?;
+    totals.decode_ms.fetch_add(t_decode.elapsed().as_millis() as u64, Ordering::Relaxed);
+
+    let kind = match mode {
+        OptimizeMode::Lossless => OutcomeKind::KeptOriginal,
+        OptimizeMode::Binarize => {
+            composite_smask(doc, image_dict, &mut decoded, totals);
+            binarize_pipeline(decoded, opts, totals)?
+        }
+        OptimizeMode::Color => color_compress(decoded, image, color_dpi, jpeg_quality)?,
+        OptimizeMode::Auto => {
+            let class = if decoded.rgb.is_none() {
+                color::ImageClass::Monochrome
+            } else {
+                let rgb = decoded.rgb.as_ref().unwrap();
+                color::classify_rgb(rgb, decoded.width, decoded.height)
+            };
+            match class {
+                color::ImageClass::Monochrome => {
+                    composite_smask(doc, image_dict, &mut decoded, totals);
+                    binarize_pipeline(decoded, opts, totals)?
+                }
+                color::ImageClass::Color => {
+                    if image.has_smask {
+                        OutcomeKind::KeptOriginal
+                    } else {
+                        color_compress(decoded, image, color_dpi, jpeg_quality)?
+                    }
+                }
+            }
+        }
+    };
+    Ok(ImageOutcome { index, kind })
 }
 
 /// `engine.py::_is_signature_present` (simplified: /AcroForm /Fields with /FT /Sig).
-fn has_signature(doc: &Document) -> bool {
-    let Ok(catalog) = doc.catalog() else {
-        return false;
-    };
-    let Ok(acroform) = catalog.get(b"AcroForm") else {
-        return false;
-    };
-    let acroform = match acroform {
-        Object::Reference(id) => match doc.get_object(*id) {
-            Ok(Object::Dictionary(dict)) => dict.clone(),
-            _ => return false,
-        },
-        Object::Dictionary(dict) => dict.clone(),
-        _ => return false,
-    };
-    let mut stack: Vec<Object> = match acroform.get(b"Fields") {
-        Ok(Object::Array(items)) => items.clone(),
-        _ => return false,
-    };
-    while let Some(field) = stack.pop() {
-        let field = match field {
-            Object::Reference(id) => match doc.get_object(id) {
-                Ok(Object::Dictionary(dict)) => Object::Dictionary(dict.clone()),
-                _ => continue,
-            },
-            other => other,
-        };
-        if let Object::Dictionary(dict) = &field {
-            if dict.get(b"FT").and_then(Object::as_name).unwrap_or(b"") == b"Sig" {
-                return true;
-            }
-            if let Ok(Object::Array(kids)) = dict.get(b"Kids") {
-                stack.extend(kids.iter().cloned());
-            }
-        }
-    }
-    false
-}
 
 /// Remove the trailer /Info, trailer /ID and every XMP /Metadata entry.
 ///
@@ -432,218 +420,16 @@ fn has_signature(doc: &Document) -> bool {
 /// megabytes. They are not needed to draw the pages. Remove every /Metadata
 /// reference (including nested dictionaries) so `sweep_unreferenced` can drop
 /// the streams too; otherwise the file barely shrinks.
-fn strip_metadata(doc: &mut Document) -> bool {
-    let mut changed = false;
-    if doc.trailer.remove(b"Info").is_some() {
-        changed = true;
-    }
-    if doc.trailer.remove(b"ID").is_some() {
-        changed = true;
-    }
-    for object in doc.objects.values_mut() {
-        changed |= strip_metadata_keys(object);
-    }
-    changed
-}
 
-/// Recursively remove `/Metadata` entries from dictionaries and stream dictionaries.
-fn strip_metadata_keys(object: &mut Object) -> bool {
-    match object {
-        Object::Dictionary(dict) => {
-            let mut changed = dict.remove(b"Metadata").is_some();
-            for (_key, value) in dict.iter_mut() {
-                changed |= strip_metadata_keys(value);
-            }
-            changed
-        }
-        Object::Array(items) => {
-            let mut changed = false;
-            for item in items.iter_mut() {
-                changed |= strip_metadata_keys(item);
-            }
-            changed
-        }
-        Object::Stream(stream) => {
-            let mut changed = stream.dict.remove(b"Metadata").is_some();
-            for (_key, value) in stream.dict.iter_mut() {
-                changed |= strip_metadata_keys(value);
-            }
-            changed
-        }
-        _ => false,
-    }
-}
-
-fn canonical(obj: &Object, out: &mut Vec<u8>) {
-    match obj {
-        Object::Name(name) => {
-            out.push(1);
-            out.extend_from_slice(name);
-        }
-        Object::Integer(number) => {
-            out.push(2);
-            out.extend_from_slice(&number.to_le_bytes());
-        }
-        Object::Real(number) => {
-            out.push(3);
-            out.extend_from_slice(&number.to_le_bytes());
-        }
-        Object::Boolean(flag) => out.push(if *flag { 4 } else { 5 }),
-        Object::Array(items) => {
-            out.push(6);
-            for item in items {
-                canonical(item, out);
-            }
-        }
-        Object::Dictionary(dict) => {
-            out.push(7);
-            for (key, value) in dict.iter() {
-                out.extend_from_slice(key);
-                out.push(0xff);
-                canonical(value, out);
-            }
-        }
-        Object::Reference(id) => {
-            out.push(8);
-            out.extend_from_slice(&id.0.to_le_bytes());
-            out.extend_from_slice(&id.1.to_le_bytes());
-        }
-        _ => out.push(9),
-    }
-}
-
-fn replace_refs(obj: &mut Object, remap: &HashMap<ObjectId, ObjectId>) {
-    match obj {
-        Object::Reference(id) => {
-            if let Some(&keep) = remap.get(id) {
-                *id = keep;
-            }
-        }
-        Object::Array(items) => {
-            for item in items.iter_mut() {
-                replace_refs(item, remap);
-            }
-        }
-        Object::Dictionary(dict) => {
-            for (_key, value) in dict.iter_mut() {
-                replace_refs(value, remap);
-            }
-        }
-        Object::Stream(stream) => {
-            for (_key, value) in stream.dict.iter_mut() {
-                replace_refs(value, remap);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Merge image XObjects with identical dictionaries and stream bytes
-/// (the equivalent of pypdf's `compress_identical_objects()`).
-/// Drop objects that nothing references any more.
-///
-/// pypdf does the same when it writes, which is why the Python output has no
-/// trace of the detached /SMask images; lopdf would otherwise write them and
-/// blow the file up (6 masks of a scanned sheet are ~54MB).
-fn sweep_unreferenced(doc: &mut Document) -> usize {
-    let mut reachable: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
-    let mut stack: Vec<ObjectId> = Vec::new();
-    let push = |obj: &Object, stack: &mut Vec<ObjectId>| collect_refs(obj, stack);
-
-    for (_key, value) in doc.trailer.iter() {
-        push(value, &mut stack);
-    }
-    for id in doc.get_pages().values() {
-        stack.push(*id);
-    }
-    while let Some(id) = stack.pop() {
-        if !reachable.insert(id) {
-            continue;
-        }
-        let Ok(object) = doc.get_object(id) else {
-            continue;
-        };
-        match object {
-            Object::Array(items) => {
-                for item in items.clone() {
-                    push(&item, &mut stack);
-                }
-            }
-            Object::Dictionary(dict) => {
-                for (_key, value) in dict.clone().iter() {
-                    push(value, &mut stack);
-                }
-            }
-            Object::Stream(stream) => {
-                for (_key, value) in stream.dict.clone().iter() {
-                    push(value, &mut stack);
-                }
-            }
-            _ => {}
-        }
-    }
-    let before = doc.objects.len();
-    doc.objects.retain(|id, _| reachable.contains(id));
-    before - doc.objects.len()
-}
-
-fn collect_refs(obj: &Object, stack: &mut Vec<ObjectId>) {
-    match obj {
-        Object::Reference(id) => stack.push(*id),
-        Object::Array(items) => {
-            for item in items {
-                collect_refs(item, stack);
-            }
-        }
-        Object::Dictionary(dict) => {
-            for (_key, value) in dict.iter() {
-                collect_refs(value, stack);
-            }
-        }
-        Object::Stream(stream) => {
-            for (_key, value) in stream.dict.iter() {
-                collect_refs(value, stack);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn dedup_identical_images(doc: &mut Document, ids: &[ObjectId]) -> usize {
-    let mut seen: HashMap<Vec<u8>, ObjectId> = HashMap::new();
-    let mut remap: HashMap<ObjectId, ObjectId> = HashMap::new();
-    for &id in ids {
-        let Some(Object::Stream(stream)) = doc.objects.get(&id) else {
-            continue;
-        };
-        let mut key = Vec::with_capacity(stream.content.len() + 128);
-        canonical(&Object::Dictionary(stream.dict.clone()), &mut key);
-        key.extend_from_slice(&stream.content);
-        match seen.get(&key) {
-            Some(&keep) => {
-                remap.insert(id, keep);
-            }
-            None => {
-                seen.insert(key, id);
-            }
-        }
-    }
-    if remap.is_empty() {
-        return 0;
-    }
-    for (_id, obj) in doc.objects.iter_mut() {
-        replace_refs(obj, &remap);
-    }
-    for id in remap.keys() {
-        doc.objects.remove(id);
-    }
-    remap.len()
-}
 
 #[derive(Default)]
 struct FileStats {
     total_images: usize,
     converted: usize,
+    binarized: usize,
+    color_compressed: usize,
+    kept_original: usize,
+    resized_pages: usize,
     skipped_small: usize,
     skipped_unsupported: usize,
     warnings: Vec<String>,
@@ -668,6 +454,9 @@ fn process_file(
     }
     if !args.keep_metadata {
         stats.metadata_stripped = strip_metadata(&mut doc);
+    }
+    if args.page_size != pagesize::PageSizeTarget::None {
+        stats.resized_pages = pagesize::unify_page_sizes(&mut doc, args.page_size)?;
     }
 
     let collect_started = Instant::now();
@@ -704,50 +493,45 @@ fn process_file(
     }
 
     let total = candidates.len();
-    let thread_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(if args.jobs > 0 {
-            args.jobs
-        } else {
-            rayon::current_num_threads()
-        })
-        .build()
-        .map_err(|e| e.to_string())?;
-    let totals = PhaseTotals::default();
-    // 進捗は「並列処理が終わってから」ではなく「1枚終わるごと」に出す。
-    // 以前は上の par_iter の完了後にまとめて progress() を呼んでいたため、
-    // 515枚の処理中はゲージが0%のまま動かず、最後の一瞬で100%まで飛んでいた。
-    // 完了枚数をアトミックに数え、各ワーカーが自分の完了時に通知する。
-    let completed = std::sync::atomic::AtomicUsize::new(0);
-    // 最初の1枚が終わるまでの無音区間（PDF解析・画像抽出）は数秒かかりうる。
-    // ここで画面が完全に止まって見えるのを避けるため、開始時点の0%を先に通知する。
-    progress(0, total);
-    let outcomes: Vec<Result<ImageOutcome, String>> = thread_pool.install(|| {
-        use rayon::prelude::*;
-        candidates
-            .par_iter()
-            .enumerate()
-            .map(|(index, image)| {
-                let outcome = process_image(index + 1, image, &doc, &opts, &totals);
-                let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                progress(done, total);
-                outcome
-            })
-            .collect()
-    });
-    if args.timing {
-        use std::sync::atomic::Ordering;
-        eprintln!(
-            "{}\n  timing: collect={}ms decode={}ms composite={}ms ops={}ms g4={}ms pixels={} ({:.2} Mpx)",
-            pipeline::timing::report(),
-            collect_ms,
-            totals.decode_ms.load(Ordering::Relaxed),
-            totals.composite_ms.load(Ordering::Relaxed),
-            totals.ops_ms.load(Ordering::Relaxed),
-            totals.encode_ms.load(Ordering::Relaxed),
-            totals.pixels.load(Ordering::Relaxed),
-            totals.pixels.load(Ordering::Relaxed) as f64 / 1_000_000.0,
-        );
-    }
+    let outcomes: Vec<Result<ImageOutcome, String>> = if args.mode == OptimizeMode::Lossless {
+        Vec::new()
+    } else {
+        let thread_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(if args.jobs > 0 { args.jobs } else { rayon::current_num_threads() })
+            .build()
+            .map_err(|e| e.to_string())?;
+        let totals = PhaseTotals::default();
+        let completed = std::sync::atomic::AtomicUsize::new(0);
+        progress(0, total);
+        let outcomes: Vec<Result<ImageOutcome, String>> = thread_pool.install(|| {
+            use rayon::prelude::*;
+            candidates
+                .par_iter()
+                .enumerate()
+                .map(|(index, image)| {
+                    let outcome = process_image(index + 1, image, &doc, &opts, &totals, args.mode, args.color_dpi, args.jpeg_quality);
+                    let done = completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    progress(done, total);
+                    outcome
+                })
+                .collect()
+        });
+        if args.timing {
+            use std::sync::atomic::Ordering;
+            eprintln!(
+                "{}\n  timing: collect={}ms decode={}ms composite={}ms ops={}ms g4={}ms pixels={} ({:.2} Mpx)",
+                pipeline::timing::report(),
+                collect_ms,
+                totals.decode_ms.load(Ordering::Relaxed),
+                totals.composite_ms.load(Ordering::Relaxed),
+                totals.ops_ms.load(Ordering::Relaxed),
+                totals.encode_ms.load(Ordering::Relaxed),
+                totals.pixels.load(Ordering::Relaxed),
+                totals.pixels.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            );
+        }
+        outcomes
+    };
 
     let mut replaced: Vec<ObjectId> = Vec::with_capacity(candidates.len());
     for (position, outcome) in outcomes.into_iter().enumerate() {
@@ -756,30 +540,49 @@ fn process_file(
             Ok(outcome) => outcome,
             Err(error) => {
                 stats.skipped_unsupported += 1;
-                stats
-                    .warnings
-                    .push(format!("画像 {}: {error}", position + 1));
+                stats.warnings.push(format!("画像 {}: {error}", position + 1));
                 continue;
             }
         };
-        let mut dict = Dictionary::new();
-        dict.set("Type", Object::Name(b"XObject".to_vec()));
-        dict.set("Subtype", Object::Name(b"Image".to_vec()));
-        dict.set("Width", Object::Integer(outcome.width as i64));
-        dict.set("Height", Object::Integer(outcome.height as i64));
-        dict.set("BitsPerComponent", Object::Integer(1));
-        dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
-        dict.set("Filter", Object::Name(b"CCITTFaxDecode".to_vec()));
-        let mut parms = Dictionary::new();
-        parms.set("K", Object::Integer(-1));
-        parms.set("Columns", Object::Integer(outcome.width as i64));
-        parms.set("Rows", Object::Integer(outcome.height as i64));
-        parms.set("BlackIs1", Object::Boolean(false));
-        dict.set("DecodeParms", Object::Dictionary(parms));
-        doc.objects
-            .insert(image.id, Object::Stream(Stream::new(dict, outcome.g4)));
-        replaced.push(image.id);
-        stats.converted += 1;
+        match outcome.kind {
+            OutcomeKind::KeptOriginal => {
+                stats.kept_original += 1;
+            }
+            OutcomeKind::Binarized { width, height, g4 } => {
+                let mut dict = Dictionary::new();
+                dict.set("Type", Object::Name(b"XObject".to_vec()));
+                dict.set("Subtype", Object::Name(b"Image".to_vec()));
+                dict.set("Width", Object::Integer(width as i64));
+                dict.set("Height", Object::Integer(height as i64));
+                dict.set("BitsPerComponent", Object::Integer(1));
+                dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+                dict.set("Filter", Object::Name(b"CCITTFaxDecode".to_vec()));
+                let mut parms = Dictionary::new();
+                parms.set("K", Object::Integer(-1));
+                parms.set("Columns", Object::Integer(width as i64));
+                parms.set("Rows", Object::Integer(height as i64));
+                parms.set("BlackIs1", Object::Boolean(false));
+                dict.set("DecodeParms", Object::Dictionary(parms));
+                doc.objects.insert(image.id, Object::Stream(Stream::new(dict, g4)));
+                replaced.push(image.id);
+                stats.binarized += 1;
+                stats.converted += 1;
+            }
+            OutcomeKind::ColorJpeg { width, height, jpeg, is_gray } => {
+                let mut dict = Dictionary::new();
+                dict.set("Type", Object::Name(b"XObject".to_vec()));
+                dict.set("Subtype", Object::Name(b"Image".to_vec()));
+                dict.set("Width", Object::Integer(width as i64));
+                dict.set("Height", Object::Integer(height as i64));
+                dict.set("BitsPerComponent", Object::Integer(8));
+                dict.set("ColorSpace", Object::Name(if is_gray { b"DeviceGray".to_vec() } else { b"DeviceRGB".to_vec() }));
+                dict.set("Filter", Object::Name(b"DCTDecode".to_vec()));
+                doc.objects.insert(image.id, Object::Stream(Stream::new(dict, jpeg)));
+                replaced.push(image.id);
+                stats.color_compressed += 1;
+                stats.converted += 1;
+            }
+        }
         let _ = outcome.index;
     }
 
@@ -788,7 +591,7 @@ fn process_file(
     }
     sweep_unreferenced(&mut doc);
 
-    let target = output_path(path, args.output_dir.as_deref());
+    let target = output_path(path, args.output_dir.as_deref(), args.mode);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -798,6 +601,47 @@ fn process_file(
     fs::rename(&temporary, &target).map_err(|e| e.to_string())?;
     stats.bytes_after = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
     Ok(stats)
+}
+
+
+
+
+fn run_estimate(args: &Args) {
+    let progress = ProgressEmitter { enabled: args.progress };
+    let total_files = args.inputs.len();
+    let mut estimates: Vec<String> = Vec::new();
+    let mut failures: Vec<(String, String)> = Vec::new();
+    for (index, source) in args.inputs.iter().enumerate() {
+        let file_number = index + 1;
+        let name = source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        progress.emit("file_start", &[("name", name.clone()), ("mode", "estimate".to_string())], &[("file", file_number as i64), ("total_files", total_files as i64)]);
+        let progress_cb = std::sync::Mutex::new(|current: usize, total: usize| {
+            let fraction = if total > 0 { current as f64 / total as f64 } else { 0.0 };
+            progress.emit("progress", &[("name", name.clone()), ("mode", "estimate".to_string()), ("message", if total > 0 { format!("画像 {current}/{total} を推定中") } else { "推定中".to_string() })], &[("file", file_number as i64), ("total_files", total_files as i64), ("image", current as i64), ("total_images", total as i64), ("fraction", (fraction * 10000.0).round() as i64)]);
+        });
+        let progress_cb = &progress_cb;
+        match estimate_file(source, args, &move |c, t| { let cb = progress_cb.lock().unwrap_or_else(|e| e.into_inner()); cb(c, t); }) {
+            Ok(r) => {
+                estimates.push(format!(
+                    "{{\"input\": \"{}\", \"bytes_before\": {}, \"lossless_bytes\": {}, \"color_bytes\": {}, \"auto_bytes\": {}, \"binarize_bytes\": {}, \"total_images\": {}, \"candidate_images\": {}, \"sampled\": {}, \"auto_binarized\": {}, \"auto_color\": {}, \"auto_kept\": {}}}",
+                    json_escape(&r.input), r.bytes_before, r.lossless_bytes, r.color_bytes, r.auto_bytes, r.binarize_bytes, r.total_images, r.candidate_images, r.sampled, r.auto_binarized, r.auto_color, r.auto_kept
+                ));
+                progress.emit("file_done", &[("name", name.clone()), ("mode", "estimate".to_string())], &[("file", file_number as i64), ("total_files", total_files as i64)]);
+            }
+            Err(error) => {
+                failures.push((source.display().to_string(), error.clone()));
+                progress.emit("file_error", &[("name", name.clone()), ("error", error.clone())], &[("file", file_number as i64)]);
+            }
+        }
+    }
+    progress.emit("all_done", &[], &[("total_files", total_files as i64), ("failed", failures.len() as i64)]);
+    let failure_json: Vec<String> = failures.iter().map(|(input, error)| format!("{{\"input\": \"{}\", \"error\": \"{}\"}}", json_escape(input), json_escape(error))).collect();
+    let payload = format!("{{\"estimates\": [{}], \"failures\": [{}]}}", estimates.join(", "), failure_json.join(", "));
+    println!("{}", ascii_escape(&payload));
+    if !failures.is_empty() {
+        for (input, error) in &failures { eprintln!("エラー: {input}: {error}"); }
+        std::process::exit(1);
+    }
 }
 
 /// 画質比較のusage（`dpo diff`）。
@@ -1206,6 +1050,10 @@ fn main() {
     if args.inputs.is_empty() {
         usage();
     }
+    if args.estimate {
+        run_estimate(&args);
+        return;
+    }
     let progress = ProgressEmitter {
         enabled: args.progress,
     };
@@ -1240,7 +1088,7 @@ fn main() {
         );
 
         let file_started = Instant::now();
-        let target = output_path(source, args.output_dir.as_deref());
+        let target = output_path(source, args.output_dir.as_deref(), args.mode);
         // 進捗はrayonのワーカースレッドから並行に飛んでくるので、
         // クロージャをMutexで包んでSyncにする（stderrへの書き込みも直列化される）。
         let progress_cb = std::sync::Mutex::new(|current: usize, total: usize| {
@@ -1273,14 +1121,19 @@ fn main() {
             Ok(stats) => {
                 let elapsed = file_started.elapsed().as_secs_f64();
                 results.push(format!(
-                    "{{\"input\": \"{}\", \"output\": \"{}\", \"total_images\": {}, \
-                     \"converted_images\": {}, \"skipped_small\": {}, \"skipped_inline\": 0, \
+                    "{{\"input\": \"{}\", \"output\": \"{}\", \"mode\": \"{}\", \"total_images\": {}, \
+                     \"converted_images\": {}, \"binarized_images\": {}, \"color_compressed_images\": {}, \"kept_images\": {}, \"resized_pages\": {}, \"skipped_small\": {}, \"skipped_inline\": 0, \
                      \"skipped_unsupported\": {}, \"bytes_before\": {}, \"bytes_after\": {}, \
                      \"metadata_stripped\": {}, \"warnings\": [{}]}}",
                     json_escape(&source.display().to_string()),
                     json_escape(&target.display().to_string()),
+                    args.mode.as_str(),
                     stats.total_images,
                     stats.converted,
+                    stats.binarized,
+                    stats.color_compressed,
+                    stats.kept_original,
+                    stats.resized_pages,
                     stats.skipped_small,
                     stats.skipped_unsupported,
                     stats.bytes_before,

@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "dpo"
-version = "0.9.4"
+version = "0.10.0"
 dependencies = [
  "chrono",
  "encoding_rs",

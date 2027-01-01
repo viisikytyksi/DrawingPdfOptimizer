@@ -46,6 +46,10 @@ pub fn is_one_bit_dict(dict: &Dictionary) -> bool {
 /// Decode one image XObject's raw stream bytes.
 pub fn decode(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
     let filters = filter_names(dict);
+    if filters.is_empty() {
+        // Raw uncompressed stream (no /Filter), e.g. PyMuPDF-embedded images.
+        return decode_uncompressed(dict, data);
+    }
     if filters.len() != 1 {
         return Err(format!(
             "unsupported filter chain {:?}",
@@ -131,15 +135,22 @@ fn decode_flate(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
         }
     }
 
+    decode_uncompressed(dict, &raw)
+}
+
+/// Parse raw (already inflated or uncompressed) sample bytes into a `Decoded`.
+fn decode_uncompressed(dict: &Dictionary, raw: &[u8]) -> Result<Decoded, String> {
+    let bits = integer(dict, b"BitsPerComponent").unwrap_or(8).clamp(1, 16) as u32;
+    let colors = color_components(dict);
     let width = integer(dict, b"Width").unwrap_or(0) as u32;
     let height = integer(dict, b"Height").unwrap_or(0) as u32;
     if width == 0 || height == 0 {
-        return Err("FlateDecode image without dimensions".to_string());
+        return Err("image without dimensions".to_string());
     }
     // グレースケール(1成分)と1bitはgrayのまま返す（2値化はgrayのみのため）。
     // bit 1-8 の1成分は直接8bit grayへ展開、8bit 3/4成分などは従来のRGB経路。
     if colors == 1 && matches!(bits, 1 | 2 | 4 | 8) {
-        let gray = samples_to_gray(&raw, width, height, bits)?;
+        let gray = samples_to_gray(raw, width, height, bits)?;
         return Ok(Decoded {
             rgb: None,
             gray: Some(gray),
@@ -147,7 +158,7 @@ fn decode_flate(dict: &Dictionary, data: &[u8]) -> Result<Decoded, String> {
             height,
         });
     }
-    let rgb = samples_to_rgb(&raw, width, height, bits, colors)?;
+    let rgb = samples_to_rgb(raw, width, height, bits, colors)?;
     Ok(Decoded {
         rgb: Some(rgb),
         gray: None,
@@ -425,5 +436,39 @@ pub fn composite_over_white(buf: &mut [u8], channels: usize, mask: &Decoded) {
             // Pillow's alpha_composite onto white: v*a/255 + 255*(1 - a/255)
             buf[index * channels + channel] = ((value * alpha + 255 * (255 - alpha)) / 255) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image_dict(width: i64, height: i64, bits: i64, color_space: &[u8]) -> Dictionary {
+        let mut dict = Dictionary::new();
+        dict.set("Width", Object::Integer(width));
+        dict.set("Height", Object::Integer(height));
+        dict.set("BitsPerComponent", Object::Integer(bits));
+        dict.set("ColorSpace", Object::Name(color_space.to_vec()));
+        dict
+    }
+
+    #[test]
+    fn uncompressed_8bit_rgb_stream() {
+        let dict = image_dict(2, 2, 8, b"DeviceRGB");
+        let raw = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30];
+        let decoded = decode(&dict, &raw).expect("uncompressed RGB");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(decoded.rgb.as_deref(), Some(raw.as_slice()));
+        assert!(decoded.gray.is_none());
+    }
+
+    #[test]
+    fn uncompressed_8bit_gray_stream() {
+        let dict = image_dict(3, 1, 8, b"DeviceGray");
+        let raw = vec![0u8, 128, 255];
+        let decoded = decode(&dict, &raw).expect("uncompressed Gray");
+        assert_eq!((decoded.width, decoded.height), (3, 1));
+        assert_eq!(decoded.gray.as_deref(), Some(raw.as_slice()));
+        assert!(decoded.rgb.is_none());
     }
 }

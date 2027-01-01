@@ -505,6 +505,7 @@ pub struct Binary {
     pub h: u32,
     /// Row-major 64-bit words; set bits are black, including after despeckling.
     pub black_bits: Vec<u64>,
+    #[allow(dead_code)]
     pub threshold: i32,
 }
 
