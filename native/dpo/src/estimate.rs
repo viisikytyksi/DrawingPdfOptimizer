@@ -230,6 +230,20 @@ fn estimate_one(
             }
         }
     }
+    let mut markup_delta: i64 = 0;
+    let mut markup_ok = false;
+    if !image.has_smask && class == color::ImageClass::Markup {
+        if let Some(rgb) = decoded.rgb.as_deref() {
+            if let Ok((flate, _, _)) =
+                color::compress_markup_indexed(rgb, decoded.width, decoded.height, opts.dpi)
+            {
+                if flate.len() < image.raw_len {
+                    markup_delta = flate.len() as i64 - image.raw_len as i64;
+                    markup_ok = true;
+                }
+            }
+        }
+    }
     // bin_delta: need binarized g4 length. Composite SMask first (as binarize does).
     // Consume `decoded` by move (no clone).
     composite_smask(doc, &image_stream.dict, &mut decoded, totals);
@@ -239,6 +253,13 @@ fn estimate_one(
     };
     let (auto_delta, kind) = match class {
         color::ImageClass::Monochrome => (bin_delta, 0u8),
+        color::ImageClass::Markup => {
+            if markup_ok {
+                (markup_delta, 1u8)
+            } else {
+                (0, 2u8)
+            }
+        }
         color::ImageClass::Color => {
             if col_ok {
                 (col_delta, 1u8)

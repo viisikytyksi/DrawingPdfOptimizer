@@ -38,6 +38,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 enum OptimizeMode {
     Auto,
     Binarize,
+    Markup,
     Color,
     Lossless,
 }
@@ -47,6 +48,7 @@ impl OptimizeMode {
         match self {
             OptimizeMode::Auto => "auto",
             OptimizeMode::Binarize => "binarize",
+            OptimizeMode::Markup => "markup",
             OptimizeMode::Color => "color",
             OptimizeMode::Lossless => "lossless",
         }
@@ -97,7 +99,7 @@ fn usage() -> ! {
          \x20 --fullname NAME        ログに記録する氏名\n\
          \x20 --jobs N               並列数（既定 0 = HW自動調整：RAM/CPUから自動選択。環境変数 DPO_JOBS でも指定可）\n\
          \x20 --resize bilinear|lanczos|bicubic|nearest  縮小方式（既定 bilinear。lanczos は約2倍遅いが Pillow 互換に近い）\n\
-         \x20 --mode auto|binarize|color|lossless      最適化モード（既定 auto）\n\
+         \x20 --mode auto|binarize|markup|color|lossless 最適化モード（既定 auto）\n\
          \x20 --color-dpi 150|200|300                  カラーJPEGの解像度（既定 150）\n\
          \x20 --jpeg-quality N                         JPEG品質 50..=95（既定 80）\n\
          \x20 --page-size none|a4|a3|a2|auto           ページサイズ統一（既定 none）\n\
@@ -182,6 +184,7 @@ fn parse_args() -> Args {
                 args.mode = match value().as_str() {
                     "auto" => OptimizeMode::Auto,
                     "binarize" => OptimizeMode::Binarize,
+                    "markup" => OptimizeMode::Markup,
                     "color" => OptimizeMode::Color,
                     "lossless" => OptimizeMode::Lossless,
                     _ => usage(),
@@ -231,7 +234,7 @@ fn output_path(source: &Path, folder: Option<&Path>, mode: OptimizeMode) -> Path
         .unwrap_or_default();
     let suffix = match mode {
         OptimizeMode::Binarize => "_2値化",
-        OptimizeMode::Auto | OptimizeMode::Color | OptimizeMode::Lossless => "_軽量化",
+        OptimizeMode::Auto | OptimizeMode::Markup | OptimizeMode::Color | OptimizeMode::Lossless => "_軽量化",
     };
     let mut candidate = dir.join(format!("{stem}{suffix}.pdf"));
     let mut number = 2;
@@ -246,6 +249,7 @@ fn output_path(source: &Path, folder: Option<&Path>, mode: OptimizeMode) -> Path
 #[derive(Debug)]
 enum OutcomeKind {
     Binarized { width: u32, height: u32, g4: Vec<u8> },
+    MarkupIndexed { width: u32, height: u32, flate: Vec<u8> },
     ColorJpeg { width: u32, height: u32, jpeg: Vec<u8>, is_gray: bool },
     KeptOriginal,
 }
@@ -351,6 +355,23 @@ fn color_compress(decoded: decode::Decoded, image: &ImageRef, color_dpi: u32, qu
     }
 }
 
+fn markup_compress(
+    decoded: decode::Decoded,
+    image: &ImageRef,
+    dpi: u32,
+) -> Result<OutcomeKind, String> {
+    let Some(rgb) = decoded.rgb else {
+        return Err("markup compression requires RGB".to_string());
+    };
+    let (flate, width, height) =
+        color::compress_markup_indexed(&rgb, decoded.width, decoded.height, dpi)?;
+    if flate.len() < image.raw_len {
+        Ok(OutcomeKind::MarkupIndexed { width, height, flate })
+    } else {
+        Ok(OutcomeKind::KeptOriginal)
+    }
+}
+
 /// Decode + prepare one image. Runs inside the rayon pool.
 fn process_image(
     index: usize,
@@ -366,7 +387,7 @@ fn process_image(
     if mode == OptimizeMode::Lossless {
         return Ok(ImageOutcome { index, kind: OutcomeKind::KeptOriginal });
     }
-    if mode == OptimizeMode::Color && image.has_smask {
+    if (mode == OptimizeMode::Color || mode == OptimizeMode::Markup) && image.has_smask {
         return Ok(ImageOutcome { index, kind: OutcomeKind::KeptOriginal });
     }
     let t_decode = Instant::now();
@@ -389,6 +410,14 @@ fn process_image(
             composite_smask(doc, image_dict, &mut decoded, totals);
             binarize_pipeline(decoded, opts, totals)?
         }
+        OptimizeMode::Markup => {
+            if decoded.rgb.is_none() {
+                composite_smask(doc, image_dict, &mut decoded, totals);
+                binarize_pipeline(decoded, opts, totals)?
+            } else {
+                markup_compress(decoded, image, opts.dpi)?
+            }
+        }
         OptimizeMode::Color => color_compress(decoded, image, color_dpi, jpeg_quality)?,
         OptimizeMode::Auto => {
             let class = if decoded.rgb.is_none() {
@@ -401,6 +430,13 @@ fn process_image(
                 color::ImageClass::Monochrome => {
                     composite_smask(doc, image_dict, &mut decoded, totals);
                     binarize_pipeline(decoded, opts, totals)?
+                }
+                color::ImageClass::Markup => {
+                    if image.has_smask {
+                        OutcomeKind::KeptOriginal
+                    } else {
+                        markup_compress(decoded, image, opts.dpi)?
+                    }
                 }
                 color::ImageClass::Color => {
                     if image.has_smask {
@@ -432,6 +468,7 @@ struct FileStats {
     total_images: usize,
     converted: usize,
     binarized: usize,
+    markup_compressed: usize,
     color_compressed: usize,
     kept_original: usize,
     resized_pages: usize,
@@ -573,6 +610,38 @@ fn process_file(
                 doc.objects.insert(image.id, Object::Stream(Stream::new(dict, g4)));
                 replaced.push(image.id);
                 stats.binarized += 1;
+                stats.converted += 1;
+            }
+            OutcomeKind::MarkupIndexed { width, height, flate } => {
+                let mut dict = Dictionary::new();
+                dict.set("Type", Object::Name(b"XObject".to_vec()));
+                dict.set("Subtype", Object::Name(b"Image".to_vec()));
+                dict.set("Width", Object::Integer(width as i64));
+                dict.set("Height", Object::Integer(height as i64));
+                dict.set("BitsPerComponent", Object::Integer(4));
+                dict.set(
+                    "ColorSpace",
+                    Object::Array(vec![
+                        Object::Name(b"Indexed".to_vec()),
+                        Object::Name(b"DeviceRGB".to_vec()),
+                        Object::Integer((color::MARKUP_PALETTE.len() - 1) as i64),
+                        Object::String(
+                            color::markup_palette_bytes(),
+                            lopdf::StringFormat::Hexadecimal,
+                        ),
+                    ]),
+                );
+                dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+                let mut parms = Dictionary::new();
+                parms.set("Predictor", Object::Integer(12));
+                parms.set("Colors", Object::Integer(1));
+                parms.set("BitsPerComponent", Object::Integer(4));
+                parms.set("Columns", Object::Integer(width as i64));
+                dict.set("DecodeParms", Object::Dictionary(parms));
+                doc.objects
+                    .insert(image.id, Object::Stream(Stream::new(dict, flate)));
+                replaced.push(image.id);
+                stats.markup_compressed += 1;
                 stats.converted += 1;
             }
             OutcomeKind::ColorJpeg { width, height, jpeg, is_gray } => {
@@ -1130,7 +1199,7 @@ fn main() {
                 let elapsed = file_started.elapsed().as_secs_f64();
                 results.push(format!(
                     "{{\"input\": \"{}\", \"output\": \"{}\", \"mode\": \"{}\", \"total_images\": {}, \
-                     \"converted_images\": {}, \"binarized_images\": {}, \"color_compressed_images\": {}, \"kept_images\": {}, \"resized_pages\": {}, \"skipped_small\": {}, \"skipped_inline\": 0, \
+                     \"converted_images\": {}, \"binarized_images\": {}, \"markup_images\": {}, \"color_compressed_images\": {}, \"kept_images\": {}, \"resized_pages\": {}, \"skipped_small\": {}, \"skipped_inline\": 0, \
                      \"skipped_unsupported\": {}, \"bytes_before\": {}, \"bytes_after\": {}, \
                      \"metadata_stripped\": {}, \"warnings\": [{}]}}",
                     json_escape(&source.display().to_string()),
@@ -1139,6 +1208,7 @@ fn main() {
                     stats.total_images,
                     stats.converted,
                     stats.binarized,
+                    stats.markup_compressed,
                     stats.color_compressed,
                     stats.kept_original,
                     stats.resized_pages,

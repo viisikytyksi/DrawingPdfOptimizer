@@ -156,6 +156,7 @@ function Apply-Theme($targetForm, [bool]$isDark, $primaryButtons, $mutedLabels) 
             }
             Set-ControlWindowTheme $control $isDark
             if ($control -is [System.Windows.Forms.ListView]) {
+                $control.GridLines = (-not $isDark)
                 try { $control.Invalidate() } catch {}
             }
         } elseif ($control -is [System.Windows.Forms.GroupBox] -or $control -is [System.Windows.Forms.Panel]) {
@@ -188,7 +189,7 @@ function Enable-ListViewDarkHeader($listView) {
         $e = $_
         $palette = $script:currentTheme
         if (-not $palette) { $palette = Get-ThemePalette $script:isDark }
-        $rect = $e.Header.Bounds
+        $rect = $e.Bounds
         $brush = New-Object System.Drawing.SolidBrush($palette.HeaderBack)
         try { $e.Graphics.FillRectangle($brush, $rect) } finally { $brush.Dispose() }
         $pen = New-Object System.Drawing.Pen($palette.HeaderBorder)
@@ -305,8 +306,8 @@ function Format-Percent([double]$before, [double]$after) {
 # ---------------------------------------------------------------------------
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "PDF 軽量化・2値化 v$appVersion"
-$form.Size = New-Object System.Drawing.Size(880, 720)
-$form.MinimumSize = New-Object System.Drawing.Size(760, 600)
+$form.ClientSize = New-Object System.Drawing.Size(880, 680)
+$form.MinimumSize = New-Object System.Drawing.Size(780, 600)
 $form.StartPosition = "CenterScreen"
 $form.Font = New-Object System.Drawing.Font("Yu Gothic UI", 9)
 $form.AllowDrop = $true
@@ -381,17 +382,16 @@ $outputGroup.Controls.Add($outputHint)
 
 $openOutputButton = New-Object System.Windows.Forms.Button
 $openOutputButton.Text = "保存先を開く"
-$openOutputButton.Location = New-Object System.Drawing.Point(12, 452)
+$openOutputButton.Location = New-Object System.Drawing.Point(345, 12)
 $openOutputButton.Size = New-Object System.Drawing.Size(110, 30)
-$openOutputButton.Anchor = "Bottom,Left"
+$openOutputButton.Anchor = "Top,Left"
 $openOutputButton.Enabled = $false
 $form.Controls.Add($openOutputButton)
 
 $settings = New-Object System.Windows.Forms.GroupBox
 $settings.Text = "最適化設定"
-$settings.Location = New-Object System.Drawing.Point(12, 492)
-$settings.Size = New-Object System.Drawing.Size(856, 110)
-$settings.Anchor = "Bottom,Left,Right"
+$settings.Location = New-Object System.Drawing.Point(12, 460)
+$settings.Size = New-Object System.Drawing.Size(856, 104)
 $form.Controls.Add($settings)
 
 $modeLabel = New-Object System.Windows.Forms.Label
@@ -401,10 +401,16 @@ $modeLabel.AutoSize = $true
 $settings.Controls.Add($modeLabel)
 
 $modeCombo = New-Object System.Windows.Forms.ComboBox
-$modeCombo.Location = New-Object System.Drawing.Point(115, 24)
-$modeCombo.Size = New-Object System.Drawing.Size(220, 25)
+$modeCombo.Location = New-Object System.Drawing.Point(100, 24)
+$modeCombo.Size = New-Object System.Drawing.Size(245, 25)
 $modeCombo.DropDownStyle = "DropDownList"
-[void]$modeCombo.Items.AddRange(@("自動判定（おすすめ）", "図面2値化（白黒1bit）", "カラー軽量化（JPEG）", "無劣化（メタデータ削除のみ）"))
+[void]$modeCombo.Items.AddRange(@(
+    "自動判定（おすすめ）",
+    "図面2値化（白黒1bit）",
+    "限定色・指摘図面（赤青シャープ）",
+    "カラー軽量化（JPEG）",
+    "無劣化（メタデータ削除のみ）"
+))
 $modeCombo.SelectedIndex = 0
 $settings.Controls.Add($modeCombo)
 
@@ -530,19 +536,19 @@ $detailGroup.Controls.Add($contrastTrack)
 
 $contrastValueLabel = New-Object System.Windows.Forms.Label
 $contrastValueLabel.Text = "1.15"
-$contrastValueLabel.Location = New-Object System.Drawing.Point(325, 95)
+$contrastValueLabel.Location = New-Object System.Drawing.Point(320, 95)
 $contrastValueLabel.AutoSize = $true
 $detailGroup.Controls.Add($contrastValueLabel)
 
 $thresholdLabel = New-Object System.Windows.Forms.Label
 $thresholdLabel.Text = "黒を増減"
-$thresholdLabel.Location = New-Object System.Drawing.Point(350, 95)
+$thresholdLabel.Location = New-Object System.Drawing.Point(375, 95)
 $thresholdLabel.AutoSize = $true
 $detailGroup.Controls.Add($thresholdLabel)
 
 $thresholdTrack = New-Object System.Windows.Forms.TrackBar
-$thresholdTrack.Location = New-Object System.Drawing.Point(425, 83)
-$thresholdTrack.Size = New-Object System.Drawing.Size(240, 45)
+$thresholdTrack.Location = New-Object System.Drawing.Point(445, 83)
+$thresholdTrack.Size = New-Object System.Drawing.Size(220, 45)
 $thresholdTrack.Minimum = -30
 $thresholdTrack.Maximum = 30
 $thresholdTrack.Value = 0
@@ -600,8 +606,9 @@ $openDialog.Multiselect = $true
 function Get-ModeValue {
     switch ($modeCombo.SelectedIndex) {
         1 { return "binarize" }
-        2 { return "color" }
-        3 { return "lossless" }
+        2 { return "markup" }
+        3 { return "color" }
+        4 { return "lossless" }
         default { return "auto" }
     }
 }
@@ -626,8 +633,8 @@ function Get-JpegQuality {
 
 function Update-ModeControls {
     $idx = $modeCombo.SelectedIndex
-    $colorEnabled = ($idx -eq 0 -or $idx -eq 2)
-    $binEnabled = ($idx -eq 0 -or $idx -eq 1)
+    $colorEnabled = ($idx -eq 0 -or $idx -eq 3)
+    $binEnabled = ($idx -eq 0 -or $idx -eq 1 -or $idx -eq 2)
     $colorDpiCombo.Enabled = $colorEnabled
     $colorDpiLabel.Enabled = $colorEnabled
     $jpegQualityCombo.Enabled = $colorEnabled
@@ -777,11 +784,12 @@ function Show-EstimateDialog($estimates) {
     $radioDefs = @(
         @("自動判定（おすすめ）", 0),
         @("図面2値化（白黒1bit）", 1),
-        @("カラー軽量化（JPEG）", 2),
-        @("無劣化（メタデータ削除のみ）", 3)
+        @("限定色・指摘図面（赤青シャープ）", 2),
+        @("カラー軽量化（JPEG）", 3),
+        @("無劣化（メタデータ削除のみ）", 4)
     )
     $radios = @()
-    $y = 304
+    $y = 296
     foreach ($def in $radioDefs) {
         $radio = New-Object System.Windows.Forms.RadioButton
         $radio.Text = $def[0]
@@ -790,7 +798,7 @@ function Show-EstimateDialog($estimates) {
         $radio.Tag = $def[1]
         $dlg.Controls.Add($radio)
         $radios += $radio
-        $y += 28
+        $y += 24
     }
     $radios[0].Checked = $true
 
@@ -905,19 +913,96 @@ $thresholdTrack.Add_ValueChanged({
 })
 
 $script:detailExpanded = $false
-$detailToggleButton.Add_Click({
+function Update-Layout {
+    $cw = $form.ClientSize.Width
+    $ch = $form.ClientSize.Height
+    $margin = 12
+    $innerW = [Math]::Max(300, $cw - $margin * 2)
+
+    $statusH = 22
+    $statusY = $ch - $statusH - 8
+    $statusLabel.Location = New-Object System.Drawing.Point($margin, $statusY)
+    $statusLabel.Size = New-Object System.Drawing.Size($innerW, $statusH)
+
+    $btnH = 32
+    $btnY = $statusY - $btnH - 8
+    $cancelW = 82
+    $estW = 125
+    $startW = 125
+    $gap = 6
+    $cancelX = $cw - $margin - $cancelW
+    $estX = $cancelX - $gap - $estW
+    $startX = $estX - $gap - $startW
+    $progW = [Math]::Max(120, $startX - $margin - 10)
+
+    $cancelButton.Location = New-Object System.Drawing.Point($cancelX, $btnY)
+    $estimateButton.Location = New-Object System.Drawing.Point($estX, $btnY)
+    $startButton.Location = New-Object System.Drawing.Point($startX, $btnY)
+    $progress.Location = New-Object System.Drawing.Point($margin, ($btnY + 3))
+    $progress.Size = New-Object System.Drawing.Size($progW, 25)
+
+    $aboveButtonsY = $btnY - 8
     if ($script:detailExpanded) {
-        $detailGroup.Visible = $false
-        $detailToggleButton.Text = "2値化の詳細設定 ▼"
-        $script:detailExpanded = $false
-        if ($form.Height -gt $form.MinimumSize.Height + 180) { $form.Height -= 180 }
-    } else {
+        $detailH = 142
+        $detailY = $aboveButtonsY - $detailH
+        $detailGroup.Location = New-Object System.Drawing.Point($margin, $detailY)
+        $detailGroup.Size = New-Object System.Drawing.Size($innerW, $detailH)
         $detailGroup.Visible = $true
-        $detailToggleButton.Text = "2値化の詳細設定 ▲"
-        $script:detailExpanded = $true
-        $form.Height += 180
-        $detailGroup.Location = New-Object System.Drawing.Point(12, $detailToggleButton.Top + $detailToggleButton.Height + 4)
+        $toggleY = $detailY - 32
+    } else {
+        $detailGroup.Visible = $false
+        $toggleY = $aboveButtonsY - 28
     }
+    $detailToggleButton.Location = New-Object System.Drawing.Point($margin, $toggleY)
+
+    $settingsH = 104
+    $settingsY = $toggleY - $settingsH - 8
+    $settings.Location = New-Object System.Drawing.Point($margin, $settingsY)
+    $settings.Size = New-Object System.Drawing.Size($innerW, $settingsH)
+
+    $outputH = 82
+    $outputY = $settingsY - $outputH - 8
+    $outputGroup.Location = New-Object System.Drawing.Point($margin, $outputY)
+    $outputGroup.Size = New-Object System.Drawing.Size($innerW, $outputH)
+    $browseButton.Location = New-Object System.Drawing.Point(($innerW - 94), 21)
+    $outputText.Size = New-Object System.Drawing.Size([Math]::Max(120, $innerW - 114), 25)
+
+    $listTop = 50
+    $listH = [Math]::Max(100, $outputY - $listTop - 8)
+    $fileList.Location = New-Object System.Drawing.Point($margin, $listTop)
+    $fileList.Size = New-Object System.Drawing.Size($innerW, $listH)
+}
+
+# Clear conflicting bottom anchors now that Update-Layout manages all positions cleanly.
+$fileList.Anchor = "None"
+$outputGroup.Anchor = "None"
+$settings.Anchor = "None"
+$detailToggleButton.Anchor = "None"
+$detailGroup.Anchor = "None"
+$progress.Anchor = "None"
+$startButton.Anchor = "None"
+$estimateButton.Anchor = "None"
+$cancelButton.Anchor = "None"
+$statusLabel.Anchor = "None"
+
+$form.Add_Resize({ Update-Layout })
+Update-Layout
+
+$detailToggleButton.Add_Click({
+    $delta = 148
+    if ($script:detailExpanded) {
+        $script:detailExpanded = $false
+        $detailToggleButton.Text = "2値化の詳細設定 ▼"
+        $newH = [Math]::Max($form.MinimumSize.Height, $form.Height - $delta)
+        $form.Height = $newH
+    } else {
+        $script:detailExpanded = $true
+        $detailToggleButton.Text = "2値化の詳細設定 ▲"
+        $maxH = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea.Height - 24
+        $newH = [Math]::Min($maxH, $form.Height + $delta)
+        if ($newH -gt $form.Height) { $form.Height = $newH }
+    }
+    Update-Layout
 })
 
 # ---------------------------------------------------------------------------
@@ -933,13 +1018,22 @@ $script:asyncPending = $null
 $script:asyncBuffer = New-Object byte[] 65536
 $script:asyncCarry = ""
 $script:runKind = "optimize"
+$script:statusBaseText = "PDFを追加してください。"
+$script:spinnerFrames = @("|", "/", "-", "\")
+$script:spinnerIndex = 0
+
+function Set-LiveStatus([string]$text) {
+    $script:statusBaseText = $text
+    $statusLabel.Text = $text
+}
 
 $script:setBusy = {
     param([bool]$busy)
     if ($busy) {
         $script:sawProgress = $false
+        $script:spinnerIndex = 0
         $progress.Style = "Marquee"
-        $progress.MarqueeAnimationSpeed = 40
+        $progress.MarqueeAnimationSpeed = 30
     } else {
         $progress.MarqueeAnimationSpeed = 0
         $progress.Style = "Blocks"
@@ -954,7 +1048,7 @@ $script:progressLine = { param([string]$line)
         switch ($ev.type) {
             "file_start" {
                 if (-not $script:sawProgress) {
-                    $statusLabel.Text = "[$($ev.file)/$($ev.total_files)] $($ev.name) を読み込み中..."
+                    Set-LiveStatus "[$($ev.file)/$($ev.total_files)] $($ev.name) を読み込み中..."
                 }
             }
             "progress" {
@@ -968,14 +1062,14 @@ $script:progressLine = { param([string]$line)
                 $value = [int][Math]::Floor($fileFrac * 100)
                 if ($value -ge 100 -and $inner -lt 1.0) { $value = 99 }
                 if ($value -gt $progress.Value) { $progress.Value = $value }
-                $statusLabel.Text = "[$($ev.file)/$($ev.total_files)] $($ev.name): $($ev.message)"
+                Set-LiveStatus "[$($ev.file)/$($ev.total_files)] $($ev.name): $($ev.message)"
             }
             "file_done" {
                 $fileFrac = $ev.file / $ev.total_files
                 $progress.MarqueeAnimationSpeed = 0
                 $progress.Style = "Blocks"
                 $progress.Value = [int]($fileFrac * 100)
-                $statusLabel.Text = "[$($ev.file)/$($ev.total_files)] $($ev.name) 完了"
+                Set-LiveStatus "[$($ev.file)/$($ev.total_files)] $($ev.name) 完了"
             }
             "all_done" {
                 $progress.MarqueeAnimationSpeed = 0
@@ -1034,6 +1128,14 @@ $timer.Add_Tick({
                 $script:asyncPending = $script:process.StandardError.BaseStream.ReadAsync(
                     $script:asyncBuffer, 0, $script:asyncBuffer.Length)
             } catch {}
+        }
+        if ($script:process -and -not $script:process.HasExited) {
+            $script:spinnerIndex = ($script:spinnerIndex + 1) % $script:spinnerFrames.Count
+            $spin = $script:spinnerFrames[$script:spinnerIndex]
+            $sec = if ($script:runWatch) { [int][Math]::Floor($script:runWatch.Elapsed.TotalSeconds) } else { 0 }
+            $elapsedClock = "{0}:{1:00}" -f [int][Math]::Floor($sec / 60), ($sec % 60)
+            $pctPart = if ($script:sawProgress) { " ($($progress.Value)%)" } else { "" }
+            $statusLabel.Text = "[$spin] 経過 $elapsedClock$pctPart  $($script:statusBaseText)"
         }
     }
     if ($script:process -and $script:process.HasExited) {
@@ -1120,7 +1222,12 @@ $timer.Add_Tick({
                     if ($r.mode -eq "lossless") {
                         $row.SubItems[4].Text = "メタデータ削除のみ"
                     } else {
-                        $detail = "2値化 $($r.binarized_images) / カラー $($r.color_compressed_images) / 維持 $($r.kept_images)"
+                        $mk = if ($null -ne $r.markup_images) { [int]$r.markup_images } else { 0 }
+                        if ($mk -gt 0) {
+                            $detail = "2値化 $($r.binarized_images) / 指摘 $mk / カラー $($r.color_compressed_images) / 維持 $($r.kept_images)"
+                        } else {
+                            $detail = "2値化 $($r.binarized_images) / カラー $($r.color_compressed_images) / 維持 $($r.kept_images)"
+                        }
                         if ($r.resized_pages -gt 0) { $detail = "$detail (用紙統一 $($r.resized_pages)p)" }
                         $row.SubItems[4].Text = $detail
                     }
