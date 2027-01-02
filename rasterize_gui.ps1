@@ -17,6 +17,225 @@ if (-not (Test-Path -LiteralPath $engineExe -PathType Leaf)) {
     $devExe = Join-Path $appRoot "native\dpo\target\release\dpo.exe"
     if (Test-Path -LiteralPath $devExe -PathType Leaf) { $engineExe = $devExe }
 }
+# ---------------------------------------------------------------------------
+# Theme support (Windows Dark Mode / Light Mode)
+# ---------------------------------------------------------------------------
+if (-not ([System.Management.Automation.PSTypeName]'DpoThemeNative').Type) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class DpoThemeNative {
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr hwnd, string subAppName, string subIdList);
+    public static void SetDarkTitleBar(IntPtr hwnd, bool dark) {
+        if (hwnd == IntPtr.Zero) { return; }
+        int value = dark ? 1 : 0;
+        int result = DwmSetWindowAttribute(hwnd, 20, ref value, sizeof(int));
+        if (result != 0) {
+            result = DwmSetWindowAttribute(hwnd, 19, ref value, sizeof(int));
+        }
+    }
+    public static void SetControlTheme(IntPtr hwnd, bool dark) {
+        if (hwnd == IntPtr.Zero) { return; }
+        try {
+            if (dark) { SetWindowTheme(hwnd, "DarkMode_Explorer", null); }
+            else { SetWindowTheme(hwnd, "", "Explorer"); }
+        } catch { }
+    }
+}
+"@
+}
+
+function Get-IsDarkMode {
+    if ($env:DPO_THEME -ieq "dark") { return $true }
+    if ($env:DPO_THEME -ieq "light") { return $false }
+    try {
+        $personalize = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -ErrorAction SilentlyContinue
+        if ($null -ne $personalize -and $null -ne $personalize.AppsUseLightTheme) {
+            return ($personalize.AppsUseLightTheme -eq 0)
+        }
+    } catch {}
+    return $false
+}
+
+function Get-ThemePalette([bool]$isDark) {
+    if ($isDark) {
+        return @{
+            FormBack = [System.Drawing.Color]::FromArgb(30, 30, 30)
+            PanelBack = [System.Drawing.Color]::FromArgb(37, 37, 38)
+            InputBack = [System.Drawing.Color]::FromArgb(45, 45, 48)
+            HeaderBack = [System.Drawing.Color]::FromArgb(37, 37, 38)
+            HeaderBorder = [System.Drawing.Color]::FromArgb(63, 63, 70)
+            ButtonBack = [System.Drawing.Color]::FromArgb(51, 51, 55)
+            ButtonHover = [System.Drawing.Color]::FromArgb(62, 62, 66)
+            ButtonDown = [System.Drawing.Color]::FromArgb(78, 78, 82)
+            ButtonBorder = [System.Drawing.Color]::FromArgb(85, 85, 85)
+            PrimaryBack = [System.Drawing.Color]::FromArgb(14, 99, 156)
+            PrimaryHover = [System.Drawing.Color]::FromArgb(17, 119, 187)
+            PrimaryFore = [System.Drawing.Color]::FromArgb(255, 255, 255)
+            Fore = [System.Drawing.Color]::FromArgb(240, 240, 240)
+            MutedFore = [System.Drawing.Color]::FromArgb(168, 168, 168)
+        }
+    } else {
+        return @{
+            FormBack = [System.Drawing.Color]::FromArgb(243, 243, 243)
+            PanelBack = [System.Drawing.Color]::FromArgb(249, 249, 249)
+            InputBack = [System.Drawing.Color]::FromArgb(255, 255, 255)
+            HeaderBack = [System.Drawing.Color]::FromArgb(234, 234, 234)
+            HeaderBorder = [System.Drawing.Color]::FromArgb(208, 208, 208)
+            ButtonBack = [System.Drawing.Color]::FromArgb(255, 255, 255)
+            ButtonHover = [System.Drawing.Color]::FromArgb(232, 232, 232)
+            ButtonDown = [System.Drawing.Color]::FromArgb(216, 216, 216)
+            ButtonBorder = [System.Drawing.Color]::FromArgb(204, 204, 204)
+            PrimaryBack = [System.Drawing.Color]::FromArgb(0, 103, 192)
+            PrimaryHover = [System.Drawing.Color]::FromArgb(0, 90, 158)
+            PrimaryFore = [System.Drawing.Color]::FromArgb(255, 255, 255)
+            Fore = [System.Drawing.Color]::FromArgb(26, 26, 26)
+            MutedFore = [System.Drawing.Color]::FromArgb(92, 92, 92)
+        }
+    }
+}
+
+function Set-WindowDarkTitleBar($targetForm, [bool]$isDark) {
+    try {
+        if ($targetForm -and $targetForm.IsHandleCreated) {
+            [DpoThemeNative]::SetDarkTitleBar($targetForm.Handle, $isDark)
+        }
+    } catch {}
+}
+
+function Set-ControlWindowTheme($control, [bool]$isDark) {
+    try {
+        if ($control -and $control.IsHandleCreated) {
+            [DpoThemeNative]::SetControlTheme($control.Handle, $isDark)
+        }
+    } catch {}
+}
+
+function Apply-Theme($targetForm, [bool]$isDark, $primaryButtons, $mutedLabels) {
+    $script:currentTheme = Get-ThemePalette $isDark
+    $script:isDark = $isDark
+    $palette = $script:currentTheme
+    if (-not $targetForm) { return }
+    $targetForm.BackColor = $palette.FormBack
+    $targetForm.ForeColor = $palette.Fore
+    Set-WindowDarkTitleBar $targetForm $isDark
+    $primarySet = @{}
+    if ($primaryButtons) {
+        foreach ($b in @($primaryButtons)) { if ($b) { $primarySet[[int]$b.GetHashCode()] = $true } }
+    }
+    $mutedSet = @{}
+    if ($mutedLabels) {
+        foreach ($l in @($mutedLabels)) { if ($l) { $mutedSet[[int]$l.GetHashCode()] = $true } }
+    }
+    $styleControl = {
+        param($control)
+        if (-not $control) { return }
+        if ($control -is [System.Windows.Forms.Button]) {
+            $control.FlatStyle = "Flat"
+            try {
+                $control.FlatAppearance.BorderSize = 1
+                $control.FlatAppearance.BorderColor = $palette.ButtonBorder
+                $control.FlatAppearance.MouseOverBackColor = $palette.ButtonHover
+                $control.FlatAppearance.MouseDownBackColor = $palette.ButtonDown
+            } catch {}
+            if ($primarySet.ContainsKey([int]$control.GetHashCode())) {
+                $control.BackColor = $palette.PrimaryBack
+                $control.ForeColor = $palette.PrimaryFore
+                try { $control.FlatAppearance.MouseOverBackColor = $palette.PrimaryHover } catch {}
+            } else {
+                $control.BackColor = $palette.ButtonBack
+                $control.ForeColor = $palette.Fore
+            }
+        } elseif ($control -is [System.Windows.Forms.TextBox] -or $control -is [System.Windows.Forms.ComboBox] -or $control -is [System.Windows.Forms.ListBox] -or $control -is [System.Windows.Forms.ListView]) {
+            $control.BackColor = $palette.InputBack
+            $control.ForeColor = $palette.Fore
+            if ($control -is [System.Windows.Forms.ComboBox]) {
+                $control.FlatStyle = if ($isDark) { "Flat" } else { "Standard" }
+            }
+            Set-ControlWindowTheme $control $isDark
+            if ($control -is [System.Windows.Forms.ListView]) {
+                try { $control.Invalidate() } catch {}
+            }
+        } elseif ($control -is [System.Windows.Forms.GroupBox] -or $control -is [System.Windows.Forms.Panel]) {
+            $control.BackColor = $palette.PanelBack
+            $control.ForeColor = $palette.Fore
+        } elseif ($control -is [System.Windows.Forms.TrackBar]) {
+            $control.BackColor = $palette.PanelBack
+            $control.ForeColor = $palette.Fore
+        } elseif ($control -is [System.Windows.Forms.Label]) {
+            if ($mutedSet.ContainsKey([int]$control.GetHashCode())) {
+                $control.ForeColor = $palette.MutedFore
+            } else {
+                $control.ForeColor = $palette.Fore
+            }
+        } elseif ($control -is [System.Windows.Forms.CheckBox] -or $control -is [System.Windows.Forms.RadioButton]) {
+            $control.ForeColor = $palette.Fore
+        }
+        if ($control.Controls) {
+            foreach ($child in $control.Controls) { & $styleControl $child }
+        }
+    }
+    foreach ($child in $targetForm.Controls) { & $styleControl $child }
+    if ($targetForm -is [System.Windows.Forms.ListView]) { try { $targetForm.Invalidate() } catch {} }
+}
+
+function Enable-ListViewDarkHeader($listView) {
+    if (-not $listView) { return }
+    $listView.OwnerDraw = $true
+    $listView.Add_DrawColumnHeader({
+        $e = $_
+        $palette = $script:currentTheme
+        if (-not $palette) { $palette = Get-ThemePalette $script:isDark }
+        $rect = $e.Header.Bounds
+        $brush = New-Object System.Drawing.SolidBrush($palette.HeaderBack)
+        try { $e.Graphics.FillRectangle($brush, $rect) } finally { $brush.Dispose() }
+        $pen = New-Object System.Drawing.Pen($palette.HeaderBorder)
+        try {
+            $e.Graphics.DrawLine($pen, $rect.Right - 1, $rect.Top, $rect.Right - 1, $rect.Bottom)
+            $e.Graphics.DrawLine($pen, $rect.Left, $rect.Bottom - 1, $rect.Right, $rect.Bottom - 1)
+        } finally { $pen.Dispose() }
+        $textBrush = New-Object System.Drawing.SolidBrush($palette.Fore)
+        try {
+            $align = $e.Header.TextAlign
+            $stringFormat = New-Object System.Drawing.StringFormat
+            try {
+                if ($align -eq "Right") { $stringFormat.Alignment = "Far" }
+                elseif ($align -eq "Center") { $stringFormat.Alignment = "Center" }
+                else { $stringFormat.Alignment = "Near" }
+                $stringFormat.LineAlignment = "Center"
+                $e.Graphics.DrawString($e.Header.Text, $e.Font, $textBrush, $rect, $stringFormat)
+            } finally { $stringFormat.Dispose() }
+        } finally { $textBrush.Dispose() }
+    })
+    $listView.Add_DrawItem({ $_.DrawDefault = $true })
+    $listView.Add_DrawSubItem({ $_.DrawDefault = $true })
+}
+
+function Register-ThemeChangeListener($targetForm, $primaryButtons, $mutedLabels) {
+    $script:isDark = Get-IsDarkMode
+    $script:currentTheme = Get-ThemePalette $script:isDark
+    $themeChangedHandler = {
+        param($sender, $e)
+        if ($e.Category -ne [Microsoft.Win32.UserPreferenceCategory]::General) { return }
+        $newDark = Get-IsDarkMode
+        if ($newDark -eq $script:isDark) { return }
+        $script:isDark = $newDark
+        try {
+            if ($targetForm -and $targetForm.IsHandleCreated -and -not $targetForm.IsDisposed) {
+                $targetForm.BeginInvoke([System.Action][scriptblock]::Create("Apply-Theme `$targetForm `$script:isDark `$primaryButtons `$mutedLabels"))
+            }
+        } catch {}
+    }
+    [Microsoft.Win32.SystemEvents]::add_UserPreferenceChanged($themeChangedHandler)
+    $script:themeChangedHandler = $themeChangedHandler
+    $targetForm.Add_FormClosed({
+        try { [Microsoft.Win32.SystemEvents]::remove_UserPreferenceChanged($script:themeChangedHandler) } catch {}
+    })
+}
+
 $script:process = $null
 
 # Read version from the engine itself (dpo --version)
@@ -363,13 +582,16 @@ $startButton.Add_Click({
 })
 $cancelButton.Add_Click({ if ($script:process -and -not $script:process.HasExited) { $script:process.Kill(); $statusLabel.Text = "処理を中止しました。" } })
 $form.Add_FormClosing({ if ($script:process -and -not $script:process.HasExited) { if ([System.Windows.Forms.MessageBox]::Show("処理中です。中止して終了しますか？", "図面PDF 全ページ画像化", "YesNo", "Question") -eq "Yes") { $script:process.Kill() } else { $_.Cancel = $true } } })
+$form.Add_HandleCreated({ Set-WindowDarkTitleBar $form $script:isDark })
+Register-ThemeChangeListener $form @($startButton) @($outputHint, $dpiHint)
+Apply-Theme $form $script:isDark @($startButton) @($outputHint, $dpiHint)
 Add-PdfFiles @($InputPdf)
 if ($fileList.Items.Count -gt 0) { $statusLabel.Text = "ドロップされたPDFを既定設定で処理します。"; $form.Add_Shown({ $startButton.PerformClick() }) }
 if ($env:DRAWING_PDF_OPTIMIZER_SMOKE_TEST -eq "1") {
     if ($env:DRAWING_PDF_OPTIMIZER_SMOKE_RESULT) {
         [System.IO.File]::WriteAllText(
             $env:DRAWING_PDF_OPTIMIZER_SMOKE_RESULT,
-            "rasterize-gui=ok files=$($fileList.Items.Count)",
+            "rasterize-gui=ok files=$($fileList.Items.Count) theme=$(if ($script:isDark) { 'dark' } else { 'light' })",
             [System.Text.Encoding]::UTF8
         )
     }
